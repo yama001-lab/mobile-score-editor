@@ -7,7 +7,7 @@ import {
   Pitch, comparePitch, diatonicIndex, fromDiatonic, fromMidi, keyAlter, samePitch, STEPS, Step,
 } from '../model/pitch';
 import {
-  Clef, copyTexts, EventLocation, Instrument, Measure, MusicEvent, NoteEvent, Score, createMeasure, createPart, equalizeMeasureCounts,
+  Clef, copyTexts, EventLocation, Instrument, Measure, MusicEvent, NoteEvent, Part, Score, createMeasure, createPart, equalizeMeasureCounts,
   beatTicks, ensureVoice, eventAt, eventTicks, findEvent, makeNote, makeRest, makeTupletGroup, measureCapacity, measureEvents,
   measureTicks, normalizeMeasure, overwriteAt, overwriteInTuplet, restsFor, splitRestAt, tickOfIndex, TimeSignature, tupletRange,
   voiceEvents, capacityAt, keyAt, measureAttrsAt, measureStartTick, reflowMeasures, shiftMeasureMarks, timeSigAt, updateMeasureAttrs,
@@ -39,6 +39,14 @@ type Listener = (reason: 'score' | 'view') => void;
 
 const MAX_HISTORY = 200;
 
+/** 元に戻す用の写し（小節ごとに文字列にして、変わらない小節は前の写しと共有する） */
+interface Snapshot {
+  head: string;
+  parts: { head: string; measures: string[] }[];
+  cursor: string;
+  sel: string | null;
+}
+
 export class Editor {
   score: Score;
   mode: Mode = 'input';
@@ -61,8 +69,9 @@ export class Editor {
   /** コピーした内容（楽譜をまたいで使える） */
   clipboard: Clip | null = null;
 
-  private undoStack: string[] = [];
-  private redoStack: string[] = [];
+  private undoStack: Snapshot[] = [];
+  private redoStack: Snapshot[] = [];
+  private lastSnap: Snapshot | null = null;
   private listeners: Listener[] = [];
   private coalesceToken: string | null = null;
 
@@ -82,6 +91,8 @@ export class Editor {
     this.score = score;
     this.undoStack = [];
     this.redoStack = [];
+    this.lastSnap = null;
+    this.coalesceToken = null;
     this.selectedId = null;
     this.range = null;
     this.rangeAnchor = null;
@@ -118,6 +129,7 @@ export class Editor {
     if (coalesce && coalesce === this.coalesceToken) {
       fn();
       this.score.updatedAt = Date.now();
+      this.redoStack = [];
       this.emit('score');
       return;
     }
@@ -125,7 +137,7 @@ export class Editor {
     // 範囲を使う操作は fn の中で範囲を設定し直す。それ以外の操作では範囲を解く
     this.range = null;
     this.rangeAnchor = null;
-    const before = JSON.stringify({ score: this.score, cursor: this.cursor, sel: this.selectedId });
+    const before = this.snapshot();
     try {
       fn();
     } catch (err) {
@@ -142,17 +154,59 @@ export class Editor {
     this.emit('score');
   }
 
-  private restore(snapshot: string) {
-    const s = JSON.parse(snapshot);
-    this.score = s.score;
-    this.cursor = s.cursor;
-    this.selectedId = s.sel;
+  private restore(snap: Snapshot) {
+    const score = JSON.parse(snap.head) as Score;
+    score.parts = snap.parts.map((p) => {
+      const part = JSON.parse(p.head) as Part;
+      part.measures = p.measures.map((m) => JSON.parse(m));
+      return part;
+    });
+    this.score = score;
+    this.cursor = JSON.parse(snap.cursor);
+    this.selectedId = snap.sel;
     this.range = null;
     this.rangeAnchor = null;
   }
 
-  private snapshot() {
-    return JSON.stringify({ score: this.score, cursor: this.cursor, sel: this.selectedId });
+  /**
+   * 元に戻す用の写し。小節ごとの文字列に分け、直前の写しと同じ小節は同じ文字列を使い回す
+   * （200小節の曲でも、1回の操作で増えるのは変わった小節の分だけ）。
+   */
+  private snapshot(): Snapshot {
+    const prev = this.lastSnap;
+    // 項目の並びを変えないよう、parts / measures は空にした形で残す
+    const snap: Snapshot = {
+      head: JSON.stringify({ ...this.score, parts: [] }),
+      parts: this.score.parts.map((part, pi) => {
+        const old = prev?.parts[pi];
+        return {
+          head: JSON.stringify({ ...part, measures: [] }),
+          measures: part.measures.map((m, mi) => {
+            const j = JSON.stringify(m);
+            const o = old?.measures[mi];
+            return o === j ? o : j;
+          }),
+        };
+      }),
+      cursor: JSON.stringify(this.cursor),
+      sel: this.selectedId,
+    };
+    this.lastSnap = snap;
+    return snap;
+  }
+
+  /** 元に戻す履歴のおおよその大きさ（文字数。同じ文字列は1回だけ数える） */
+  historySize(): number {
+    const seen = new Set<string>();
+    let n = 0;
+    for (const s of [...this.undoStack, ...this.redoStack]) {
+      n += s.head.length + s.cursor.length;
+      for (const p of s.parts) {
+        n += p.head.length;
+        for (const m of p.measures) if (!seen.has(m)) { seen.add(m); n += m.length; }
+      }
+    }
+    return n;
   }
 
   /** ドラッグなどの一続きの操作の終わり */
@@ -163,16 +217,21 @@ export class Editor {
   undo() {
     const s = this.undoStack.pop();
     if (!s) return;
+    this.coalesceToken = null;
     this.redoStack.push(this.snapshot());
     this.restore(s);
+    // 戻した内容も「いま書き換えた」ものとして保存・バックアップの判定に数える
+    this.score.updatedAt = Date.now();
     this.emit('score');
   }
 
   redo() {
     const s = this.redoStack.pop();
     if (!s) return;
+    this.coalesceToken = null;
     this.undoStack.push(this.snapshot());
     this.restore(s);
+    this.score.updatedAt = Date.now();
     this.emit('score');
   }
 
@@ -1456,6 +1515,16 @@ export class Editor {
     if (!part || part.name === name) return;
     this.mutate(() => {
       part.name = name;
+    });
+  }
+
+  /** 譜表の再生の音量（0〜1、0で消音） */
+  setPartVolume(index: number, volume: number) {
+    const part = this.score.parts[index];
+    if (!part) return;
+    this.mutate(() => {
+      if (volume >= 1) delete part.volume;
+      else part.volume = Math.max(0, volume);
     });
   }
 

@@ -132,6 +132,8 @@ export interface Part {
   name: string;
   clef: Clef;
   instrument: Instrument;
+  /** 再生の音量（0〜1、0で消音）。省略時 1 */
+  volume?: number;
   measures: Measure[];
 }
 

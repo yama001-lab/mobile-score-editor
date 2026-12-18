@@ -41,10 +41,16 @@
   起動時に `initStorage()`（main.ts の top-level await）が全曲をメモリに読み込むので、`listScores()` / `loadScore()` / `saveScore()` は同期のまま使える。
   書き込みは順番に IndexedDB へ流し、失敗は `onStorageError()` で知らせる。`flushStorage()` で書き込みを待てる
 - 以前の版が localStorage に置いた楽譜（`score-editor:score:*` と `score-editor:index`）は、`initStorage()` が IndexedDB へ移してから消す（同じ id は新しいほう）
+- 書き込みに失敗したら接続を開き直して1回やり直す（iPad は裏に回すと接続が切れる）。open は5秒で諦めて localStorage で始める（次の起動で移す）
+- 書いたら BroadcastChannel（`score-editor`）で知らせ、ほかのタブは `refreshStorage()` で読み直す。画面に戻ったときも読み直す。
+  開いている楽譜があちらで新しくなっていて、こちらに保存前の変更がなければ読み込む（main.ts の `pickUpExternal()`）
+- 削除はゴミ箱（`trashedAt`）。30日たったら起動時に `purgeTrash()` が消す。`listScores()` はゴミ箱を除く
 - IndexedDB が使えないときと `initStorage()` の前（単体テスト）は localStorage のまま。最後に開いた曲（`score-editor:last`）と画面の設定はいつも localStorage
 
 ### 予期しないエラー
 
+- 元に戻す履歴（`Snapshot`）は小節ごとの JSON 文字列。直前の写しと同じ小節は同じ文字列を使い回すので、長い曲でも1回の操作で増えるのは変わった小節の分だけ。
+  元に戻す・やり直しでも `updatedAt` は今の時刻にする
 - `Editor.mutate()` は操作の途中で例外が出たら操作前の状態に戻してから投げ直す（楽譜を壊れたまま保存しない）
 - main.ts の `showError()` が window の error / unhandledrejection と描画の失敗を拾ってお知らせを出す
 
@@ -52,7 +58,8 @@
 
 - ビルドのあと `vite.config.ts` の `precacheList()` が、dist の全ファイルの一覧と版の印（中身のハッシュ）を sw.js に書き込む。
   サービスワーカーは版ごとのキャッシュに全部を前もって入れ、古い版のキャッシュは消す
-- 新しいサービスワーカーに切り替わったら（`controllerchange`）、画面上に「開き直す」を出す
+- 新しい版は待機させ（`skipWaiting` しない）、画面上に「開き直す」を出す。押したら `skip-waiting` を送って切り替え、読み込み直す。
+  「あとで」の間は古い版のキャッシュが残るので、古いページの部品（PDF・取り込み）も読める
 
 ### 保存の安全策（`src/storage/backup.ts`）
 
@@ -93,6 +100,12 @@
 
 道具を足すときは `#palette` に `.group` を足すか、既存のグループに `button.tool`（アイコン＋短い名前）を足す。
 ポップアップのメニューは `#measure-menu` と同じ形で作れる。
+
+## 挿入・パート譜
+
+- 挿入は `range.ts` の `insertEvents()`：入力位置から後ろ（その譜表・声部）を取り出し、休符にしてから「入れた音＋取り出した音」を書き直す。
+  曲の終わりの休符は入れた長さまで捨てる。ずらすと連符が小節線をまたぐときは何もしない（`Editor.lastNotice` で知らせる）
+- パート譜は `extractParts()`（score.ts）で選んだ譜表だけの楽譜を作り、`exportPdf(score, { partLabel })` で書き出す
 
 ## 範囲選択とコピー・貼り付け
 

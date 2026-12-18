@@ -9,9 +9,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "fflate": "^0.8.2",
-    "jspdf": "^2.5.2",
-    "svg2pdf.js": "^2.2.4",
+    "fflate": "^0.8.4",
+    "jspdf": "^4.2.1",
+    "svg2pdf.js": "^2.9.0",
     "vexflow": "^4.2.5"
   },
   "devDependencies": {

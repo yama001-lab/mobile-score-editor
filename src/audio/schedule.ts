@@ -56,12 +56,17 @@ export function secondsPerTick(tempo: number) {
  * fromMeasure 小節目（0始まり）から最後まで。リピート記号と番号付きカッコをたどって、同じ小節を何度も鳴らす。
  * タイでつながった同じ高さの音は1つの長い音にする。テンポは小節ごと（途中のテンポ変更は小節の頭から効く）。
  */
-export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
+export function buildSchedule(score: Score, fromMeasure = 0, toMeasure?: number): Schedule {
   const full = playOrder(score);
   // 再生を始める小節が最初に出てくる所から（なければその後ろの小節から）
   let k0 = full.indexOf(fromMeasure);
   if (k0 < 0) k0 = full.findIndex((m) => m > fromMeasure);
-  const order = k0 < 0 ? [] : full.slice(k0);
+  let order = k0 < 0 ? [] : full.slice(k0);
+  // toMeasure までの区間だけ（範囲の再生）：区間の外へ出たところで終わる
+  if (toMeasure !== undefined) {
+    const k1 = order.findIndex((m) => m < fromMeasure || m > toMeasure);
+    if (k1 >= 0) order = order.slice(0, k1);
+  }
   // 演奏順の各小節の開始時刻と、1ティックの秒数
   const starts: number[] = [];
   const spts: number[] = [];
@@ -102,6 +107,9 @@ export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
   const played = new Map<string, { start: number; end: number }[]>();
   score.parts.forEach((part, partIndex) => {
     const dyn = new DynamicsTrack(score, partIndex);
+    // 譜表ごとの音量（0〜1）。0（消音）なら鳴らさない
+    const partGain = part.volume ?? 1;
+    if (partGain <= 0) return;
     /** 声部1の強さ（小節の位置 → 強さ）。声部2の音は、同じ時刻の声部1の強さで鳴らす */
     const v1Levels = new Map<number, { tick: number; level: number }[]>();
     // 声部ごとに。目印（再生位置）は声部1だけ
@@ -135,7 +143,7 @@ export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
                 for (const p of gr.pitches) {
                   notes.push({
                     time: start + g.offsets[gi], duration: g.lengths[gi], midi: toMidi(p) + shift, instrument: part.instrument,
-                    partIndex, velocity: noteVelocity(ev, level) * 0.85,
+                    partIndex, velocity: noteVelocity(ev, level) * 0.85 * partGain,
                   });
                 }
               });
@@ -150,7 +158,7 @@ export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
               else {
                 n = {
                   time: mainStart, duration: playEnd - mainStart, midi, instrument: part.instrument, partIndex,
-                  velocity: noteVelocity(ev, level),
+                  velocity: noteVelocity(ev, level) * partGain,
                 };
                 notes.push(n);
               }

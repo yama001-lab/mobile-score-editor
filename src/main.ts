@@ -3,7 +3,7 @@ import { Editor, Mode } from './editor/editor';
 import { DURATION_LABELS, DurationType } from './model/duration';
 import { keyLabelJa, Step, toMidi } from './model/pitch';
 import {
-  Clef, INSTRUMENTS, Instrument, JumpKind, Score, createScore, extractParts, uid, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
+  Clef, INSTRUMENTS, Instrument, JumpKind, Score, createScore, extractParts, measureStartTick, uid, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
   timeSigAt, timeSigChangeAt,
 } from './model/score';
 import { Player } from './audio/player';
@@ -22,7 +22,8 @@ import { Stroke, boxOf, clusterStrokes, recognizeCluster } from './handwriting/r
 import { TextEntry } from './ui/text-entry';
 import { TextHit } from './render/texts';
 import {
-  deleteScore, initStorage, lastScoreId, listScores, loadScore, migrate, onStorageError, saveScore, storageBackend, usageBytes,
+  deleteScore, initStorage, lastScoreId, listScores, listTrash, loadScore, migrate, onExternalChange, onStorageError, purgeScore,
+  flushStorage, refreshStorage, restoreScore, saveScore, storageBackend, usageBytes, TRASH_DAYS,
 } from './storage/local';
 import {
   BackupState, LOCAL_LIMIT_BYTES, PersistState, backupAll, backupFileName, changedSinceBackup, isQuotaError,
@@ -90,7 +91,10 @@ function showError(err: unknown, where = '操作') {
   if (now - lastErrorAt < 1500) return; // 続けて出たものはまとめる
   lastErrorAt = now;
   const msg = err instanceof Error ? err.message : String(err ?? '');
-  toast(`${where}の途中で問題が起きたため、取り消しました。楽譜は保存されています。${msg ? `（${msg.slice(0, 80)}）` : ''}`, 6000);
+  const saveFailed = $('#save-status').classList.contains('error');
+  toast(`${where}の途中で問題が起きました。編集の操作だった場合は、その操作の前の状態に戻しています。`
+    + (saveFailed ? '保存もできていないので、バックアップを取ってください。' : '')
+    + (msg ? `（${msg.slice(0, 80)}）` : ''), 6000);
 }
 window.addEventListener('error', (e) => showError(e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => showError(e.reason));
@@ -265,6 +269,30 @@ editor.onChange((reason) => {
       }
     }, 400);
   }
+});
+
+/** 別の楽譜に切り替える。待っている保存を先に済ませる */
+function openScore(sc: Score) {
+  flushSave();
+  editor.load(sc);
+}
+
+// 同じ楽譜を別のタブ・ホーム画面のアプリでも開いているとき：あちらの新しい版を読み込む
+function pickUpExternal() {
+  const cur = loadScore(editor.score.id);
+  if (!cur || cur.updatedAt <= editor.score.updatedAt) return;
+  if (saveTimer) {
+    // こちらにも保存前の変更がある：こちらを残し、知らせる
+    toast('別の画面でもこの楽譜が書き換えられています。こちらの変更で上書きします。', 6000);
+    return;
+  }
+  editor.load(cur);
+  toast('別の画面での変更を読み込みました');
+}
+onExternalChange((ids) => { if (ids.includes(editor.score.id)) pickUpExternal(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  void refreshStorage().then(pickUpExternal);
 });
 
 // ---------- タップ・ペン操作 ----------
@@ -740,7 +768,10 @@ const dlgList = $<HTMLDialogElement>('#dlg-list');
 function openList() {
   const ul = $('#score-list');
   ul.innerHTML = '';
-  for (const s of listScores()) {
+  const q = $<HTMLInputElement>('#score-search').value.trim().toLowerCase();
+  const all = listScores();
+  $('#score-search').hidden = all.length < 6 && !q;
+  for (const s of all.filter((x) => !q || x.title.toLowerCase().includes(q))) {
     const li = document.createElement('li');
     if (s.id === editor.score.id) li.className = 'current';
     const name = document.createElement('span');
@@ -751,7 +782,7 @@ function openList() {
     name.appendChild(small);
     name.addEventListener('click', () => {
       const sc = loadScore(s.id);
-      if (sc) { editor.load(sc); saveScore(sc); }
+      if (sc) { openScore(sc); saveScore(sc); }
       dlgList.close();
     });
     const dup = document.createElement('button');
@@ -765,7 +796,7 @@ function openList() {
       if (!src) return;
       const copy: Score = { ...JSON.parse(JSON.stringify(src)), id: uid(), title: `${src.title}のコピー`, updatedAt: Date.now() };
       saveScore(copy);
-      editor.load(copy);
+      openScore(copy);
       dlgList.close();
       toast(`「${copy.title}」を作りました`);
     });
@@ -773,13 +804,15 @@ function openList() {
     del.type = 'button';
     del.className = 'pb danger';
     del.textContent = '削除';
+    del.title = 'ゴミ箱に入れる（' + TRASH_DAYS + '日のあいだは戻せます）';
     del.addEventListener('click', () => {
-      if (!confirm(`「${s.title}」を削除しますか？`)) return;
+      if (s.id === editor.score.id) flushSave();
       deleteScore(s.id);
+      toast(`「${s.title}」をゴミ箱に入れました。${TRASH_DAYS}日のあいだは、一覧の下の「ゴミ箱」から戻せます。`, 5000);
       if (s.id === editor.score.id) {
         const next = listScores()[0];
         const sc = next ? loadScore(next.id) : null;
-        editor.load(sc ?? createScore());
+        openScore(sc ?? createScore());
         saveScore(editor.score);
       }
       openList();
@@ -787,14 +820,52 @@ function openList() {
     li.append(name, dup, del);
     ul.appendChild(li);
   }
+  renderTrash();
   updateBackupStatus();
   if (!dlgList.open) dlgList.showModal();
+}
+$('#score-search').addEventListener('input', () => openList());
+
+/** ゴミ箱：戻す・完全に消す */
+function renderTrash() {
+  const box = $('#trash');
+  const list = listTrash();
+  box.hidden = !list.length;
+  $('#trash-count').textContent = String(list.length);
+  const ul = $('#trash-list');
+  ul.innerHTML = '';
+  for (const s of list) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = s.title;
+    const small = document.createElement('small');
+    const left = Math.max(0, TRASH_DAYS - Math.floor((Date.now() - (s.trashedAt ?? 0)) / 86400000));
+    small.textContent = `あと${left}日で消えます`;
+    name.appendChild(small);
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'pb';
+    back.textContent = '戻す';
+    back.addEventListener('click', () => { restoreScore(s.id); openList(); });
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.className = 'pb danger';
+    purge.textContent = '完全に消す';
+    purge.addEventListener('click', () => {
+      if (!confirm(`「${s.title}」を完全に消します。戻せません。よろしいですか？`)) return;
+      purgeScore(s.id);
+      openList();
+    });
+    li.append(name, back, purge);
+    ul.appendChild(li);
+  }
 }
 on('#btn-list', openList);
 function newScore(grand: boolean) {
   const s = createScore({ grandStaff: grand });
   saveScore(s);
-  editor.load(s);
+  openScore(s);
   setMode('input');
   dlgList.close();
 }
@@ -823,7 +894,7 @@ $<HTMLInputElement>('#file-import-score').addEventListener('change', async (e) =
     r.score.id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
     r.score.updatedAt = Date.now();
     saveScore(r.score);
-    editor.load(r.score);
+    openScore(r.score);
     dlgList.close();
     const what = r.source === 'pdf' ? 'PDFから楽譜を戻しました' : r.source === 'musicxml' ? 'MusicXMLを取り込みました' : '楽譜を開きました';
     toast(r.warnings.length ? `${what}。注意：${r.warnings.join('／')}` : `${what}（${r.score.parts[0].measures.length}小節）`, r.warnings.length ? 9000 : 3500);
@@ -857,7 +928,7 @@ $<HTMLInputElement>('#file-import').addEventListener('change', async (e) => {
     const s = migrate(JSON.parse(await file.text()));
     s.id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
     saveScore(s);
-    editor.load(s);
+    openScore(s);
     dlgList.close();
   } catch (err) {
     alert('読み込めませんでした: ' + (err as Error).message);
@@ -946,10 +1017,11 @@ $<HTMLInputElement>('#file-restore').addEventListener('change', async (e) => {
   if (!file) return;
   try {
     const scores = parseBackup(await file.text());
+    flushSave();
     const r = restoreBackup(scores);
     // 開いている楽譜がバックアップで新しくなったら開き直す
     const cur = loadScore(editor.score.id);
-    if (cur && cur.updatedAt > editor.score.updatedAt) editor.load(cur);
+    if (cur && cur.updatedAt > editor.score.updatedAt) openScore(cur);
     openList();
     const parts = [`${r.added}曲を追加`];
     if (r.updated) parts.push(`${r.updated}曲を新しい版に更新`);
@@ -972,7 +1044,7 @@ for (let f = -7; f <= 7; f++) {
   const label = f === 0 ? '調号なし（ハ長調／イ短調）' : `${Math.abs(f)}${f > 0 ? '♯' : '♭'}（${keyLabelJa(f)}）`;
   keySel.add(new Option(label, String(f)));
 }
-let pendingClefs: { clef: Clef; instrument: Instrument; name: string; remove: boolean; isNew: boolean }[] = [];
+let pendingClefs: { clef: Clef; instrument: Instrument; name: string; volume: number; remove: boolean; isNew: boolean }[] = [];
 
 function renderPartList() {
   const ul = $('#part-list');
@@ -997,13 +1069,18 @@ function renderPartList() {
     INSTRUMENTS.forEach(([v, t]) => inst.add(new Option(t, v)));
     inst.value = p.instrument;
     inst.addEventListener('change', () => (p.instrument = inst.value as Instrument));
+    const vol = document.createElement('select');
+    vol.title = '再生の音量';
+    [[1, '音量100%'], [0.75, '75%'], [0.5, '50%'], [0.25, '25%'], [0, '消音']].forEach(([v, t]) => vol.add(new Option(String(t), String(v))));
+    vol.value = String(p.volume);
+    vol.addEventListener('change', () => (p.volume = Number(vol.value)));
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'pb danger';
     del.textContent = '削除';
     del.disabled = pendingClefs.filter((q) => !q.remove).length <= 1;
     del.addEventListener('click', () => { p.remove = true; renderPartList(); });
-    li.append(label, sel, inst, del);
+    li.append(label, sel, inst, vol, del);
     ul.appendChild(li);
   });
 }
@@ -1018,13 +1095,13 @@ function openSettings() {
   $<HTMLSelectElement>('#set-beattype').value = String(s.timeSignature.beatType);
   keySel.value = String(s.keyFifths);
   perSystemSel.value = String(s.layout?.measuresPerSystem ?? 0);
-  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, name: p.name, remove: false, isNew: false }));
+  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, name: p.name, volume: p.volume ?? 1, remove: false, isNew: false }));
   renderPartList();
   dlgSet.showModal();
 }
 on('#btn-settings', openSettings);
-on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', name: '', remove: false, isNew: true }); renderPartList(); });
-on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', name: '', remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', name: '', volume: 1, remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', name: '', volume: 1, remove: false, isNew: true }); renderPartList(); });
 
 dlgSet.addEventListener('close', () => {
   if (dlgSet.returnValue !== 'ok') return;
@@ -1059,6 +1136,7 @@ dlgSet.addEventListener('close', () => {
     if (p.isNew) editor.addPart(p.clef);
     if (editor.score.parts[i] && editor.score.parts[i].instrument !== p.instrument) editor.setPartInstrument(i, p.instrument);
     if (editor.score.parts[i] && p.name.trim()) editor.setPartName(i, p.name.trim());
+    if (editor.score.parts[i] && (editor.score.parts[i].volume ?? 1) !== p.volume) editor.setPartVolume(i, p.volume);
   });
 });
 
@@ -1085,8 +1163,9 @@ function previewSelected(pos?: number) {
 }
 
 // iPadで音が出るよう、最初に触れたときに音の準備をする
-document.addEventListener('pointerdown', unlock, { capture: true, once: true });
-document.addEventListener('keydown', unlock, { capture: true, once: true });
+// iPad はスリープや別のアプリから戻ると音が止まった状態になることがあるので、触れるたびに確かめる（止まっていなければ何もしない）
+document.addEventListener('pointerdown', unlock, { capture: true });
+document.addEventListener('keydown', unlock, { capture: true });
 
 // ---------- 画面の鍵盤 ----------
 
@@ -1110,6 +1189,14 @@ const keyboard = new PianoKeyboard($('#keyboard'), {
   },
 }, Number(safeGet('score-editor:kb-octave')) || 3);
 
+/** 押さえたままの鍵の音をすべて止める（画面の回転・オクターブ切り替え・裏に回したとき） */
+function releaseHeld() {
+  for (const v of held.values()) v.stop();
+  held.clear();
+}
+window.addEventListener('blur', releaseHeld);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') releaseHeld(); });
+
 function updateRange() {
   const range = keyboard.rangeLabel();
   $('#kb-oct-down').title = `1オクターブ下へ（いま ${range}）`;
@@ -1126,8 +1213,8 @@ function setPanel(show: boolean) {
   requestAnimationFrame(() => requestAnimationFrame(() => focusInputPosition(true)));
 }
 on('#btn-keyboard', () => setPanel(panel.hidden));
-on('#kb-oct-down', () => { keyboard.shiftOctave(-1); updateRange(); });
-on('#kb-oct-up', () => { keyboard.shiftOctave(1); updateRange(); });
+on('#kb-oct-down', () => { releaseHeld(); keyboard.shiftOctave(-1); updateRange(); });
+on('#kb-oct-up', () => { releaseHeld(); keyboard.shiftOctave(1); updateRange(); });
 
 // ---------- 再生 ----------
 
@@ -1185,6 +1272,7 @@ function stopPlayback() {
 
 let metronomeOn = safeGet('score-editor:metronome') === '1';
 let countInOn = safeGet('score-editor:count-in') === '1';
+let loopOn = safeGet('score-editor:loop') !== '0';
 const metroMenu = $('#metronome-menu');
 function updateMetronome() {
   const on1 = $('#btn-metro-on');
@@ -1193,6 +1281,9 @@ function updateMetronome() {
   on2.textContent = (countInOn ? '✓ ' : '　 ') + '1小節カウントしてから始める';
   on1.setAttribute('aria-checked', String(metronomeOn));
   on2.setAttribute('aria-checked', String(countInOn));
+  const on3 = $('#btn-metro-loop');
+  on3.textContent = (loopOn ? '✓ ' : '　 ') + '範囲を選んで再生したら、くり返す';
+  on3.setAttribute('aria-checked', String(loopOn));
   $('#btn-metronome').classList.toggle('on', metronomeOn || countInOn);
 }
 updateMetronome();
@@ -1209,6 +1300,7 @@ document.addEventListener('pointerdown', (e) => {
   if (!metroMenu.hidden && !t.closest('#metronome-menu, #btn-metronome')) metroMenu.hidden = true;
 }, { capture: true });
 on('#btn-metro-on', () => { metronomeOn = !metronomeOn; safeSet('score-editor:metronome', metronomeOn ? '1' : '0'); updateMetronome(); });
+on('#btn-metro-loop', () => { loopOn = !loopOn; safeSet('score-editor:loop', loopOn ? '1' : '0'); updateMetronome(); });
 on('#btn-metro-count', () => { countInOn = !countInOn; safeSet('score-editor:count-in', countInOn ? '1' : '0'); updateMetronome(); });
 
 function togglePlay(fromMeasure = editor.cursor.measureIndex) {
@@ -1216,8 +1308,19 @@ function togglePlay(fromMeasure = editor.cursor.measureIndex) {
   for (const v of held.values()) v.stop();
   held.clear();
   playMarks = [];
+  // 範囲を選んでいたら、その小節だけを再生（くり返しがオンなら止めるまでくり返す）
+  let toMeasure: number | undefined;
+  const r = editor.range;
+  if (r) {
+    const n = editor.score.parts[0].measures.length;
+    const at = (tick: number) => { let mi = 0; while (mi + 1 < n && measureStartTick(editor.score, mi + 1) <= tick) mi++; return mi; };
+    fromMeasure = at(r.start);
+    toMeasure = at(Math.max(r.start, r.end - 1));
+  }
   const ok = player.play(editor.score, {
     fromMeasure,
+    toMeasure,
+    loop: toMeasure !== undefined && loopOn,
     metronome: metronomeOn,
     countIn: countInOn,
     onMark(m) {
@@ -1470,12 +1573,22 @@ document.addEventListener('dblclick', (e) => e.preventDefault());
 // ---------- 起動 ----------
 
 window.addEventListener('resize', () => {
+  releaseHeld();
   if (panelShown()) { keyboard.layout(); updateRange(); }
   requestRender();
 });
 // 初めての人には鍵盤を出しておく
 setPanel(safeGet('score-editor:keyboard') !== '0');
-render();
+try {
+  render();
+} catch (err) {
+  // 前回の楽譜が壊れていて描けない：一覧には残したまま、新しい楽譜で始める（毎回の起動で止まらないように）
+  console.error(err);
+  const broken = editor.score.title;
+  editor.load(createScore());
+  render();
+  toast(`前回の楽譜「${broken}」を表示できなかったため、新しい楽譜で始めました。元の楽譜は一覧に残っています。`, 8000);
+}
 try {
   saveScore(editor.score);
   statusEl.textContent = '保存済み';
@@ -1487,17 +1600,36 @@ requestPersist().then((st) => { persistState = st; });
 setTimeout(maybeRemindBackup, 4000);
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  const hadController = !!navigator.serviceWorker.controller;
+  // 新しい版は「待機」させておき、開き直すと決めたときだけ切り替える。
+  // 「あとで」の間は古い版の部品（PDF書き出し・取り込み）が古いキャッシュから読めるので、使い続けられる
+  let reloading = false;
+  let waiting: ServiceWorker | null = null;
+  const offer = (w: ServiceWorker | null) => {
+    if (!w || !navigator.serviceWorker.controller) return; // 初めて入ったときは知らせない
+    waiting = w;
+    $('#update-banner').hidden = false;
+  };
   navigator.serviceWorker.register('./sw.js').then((reg) => {
+    offer(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      w?.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); });
+    });
     // 開いたままでも、ときどき新しい版を確かめる
     setInterval(() => reg.update().catch(() => undefined), 60 * 60 * 1000);
   }).catch(() => { /* オフライン対応なしで続ける */ });
-  // 新しい版が入ったら知らせる（開き直すと反映。楽譜は先に保存する）
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController) return;
-    $('#update-banner').hidden = false;
+    if (!reloading) return;
+    location.reload();
   });
-  on('#btn-update-reload', () => { flushSave(); location.reload(); });
+  on('#btn-update-reload', () => {
+    flushSave();
+    void flushStorage().then(() => {
+      if (!waiting) { location.reload(); return; }
+      reloading = true;
+      waiting.postMessage('skip-waiting');
+    });
+  });
   on('#btn-update-later', () => { $('#update-banner').hidden = true; });
 }
 

@@ -102,3 +102,34 @@ describe('パート譜・譜表の名前・音色の出し入れ', async () => {
     expect(back.parts[0].instrument).toBe('flute');
   });
 });
+
+describe('元に戻す履歴', () => {
+  it('長い曲でも、1回の操作で増えるのは変わった小節の分だけ', () => {
+    const e = new Editor(createScore({ grandStaff: true }));
+    e.setMode('input');
+    for (let i = 0; i < 200 * 4; i++) e.inputStep('C');
+    const full = JSON.stringify(e.score).length;
+    for (let i = 0; i < 100; i++) e.inputStep('D');
+    // 全体の写しを100回とる（約 full×100）より十分小さい
+    expect(e.historySize()).toBeLessThan(full * 10);
+  });
+
+  it('元に戻したあとに続けて入力すると、やり直しの履歴は消える（入力が消えない）', () => {
+    const e = new Editor(createScore());
+    e.setMode('input');
+    e.inputStep('C');
+    e.inputStep('D');
+    e.undo();
+    e.inputStep('E');
+    e.redo(); // やり直すものはない
+    expect(e.score.parts[0].measures[0].events.slice(0, 2).map((x) => (x.kind === 'note' ? x.pitches[0].step : 'r'))).toEqual(['C', 'E']);
+  });
+
+  it('元に戻すと更新時刻は進む（バックアップの判定がずれない）', () => {
+    const e = new Editor(createScore());
+    e.inputMidi(60);
+    const t = e.score.updatedAt;
+    e.undo();
+    expect(e.score.updatedAt).toBeGreaterThanOrEqual(t);
+  });
+});

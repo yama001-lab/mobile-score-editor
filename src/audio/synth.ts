@@ -27,11 +27,16 @@ export function audioContext(): AudioContext | null {
   return ctx;
 }
 
+let unlocked = false;
+
 /** 画面に触れたときに呼ぶ。iPadで音が出るようにする。 */
 export function unlock() {
   const c = audioContext();
   if (!c) return;
-  if (c.state !== 'running') void c.resume();
+  // 鳴る状態なら何もしない（触れるたびに呼ばれる。スリープ・着信のあとは suspended / interrupted になる）
+  if (c.state === 'running' && unlocked) return;
+  unlocked = true;
+  void c.resume().catch(() => undefined);
   // iOSの古い版向け：無音を一度鳴らすと以降の音が出る
   const b = c.createBuffer(1, 1, 22050);
   const s = c.createBufferSource();
@@ -199,9 +204,9 @@ function osc(c: AudioContext, type: OscillatorType, freq: number, detune: number
 }
 
 /** メトロノームのクリック。accent は小節の頭 */
-export function playClick(start: number, accent: boolean): void {
+export function playClick(start: number, accent: boolean): Voice | null {
   const c = audioContext();
-  if (!c || !master) return;
+  if (!c || !master) return null;
   const t = Math.max(start, c.currentTime);
   const o = c.createOscillator();
   o.type = 'square';
@@ -214,6 +219,12 @@ export function playClick(start: number, accent: boolean): void {
   o.start(t);
   safeStop(o, t + 0.07);
   setTimeout(() => g.disconnect(), Math.max(0, (t - c.currentTime) * 1000) + 200);
+  // 止めたとき：まだ鳴っていない（予約しただけの）クリックも鳴らさない
+  return {
+    stop: () => {
+      try { g.disconnect(); } catch { /* もう外れている */ }
+    },
+  };
 }
 
 function safeStop(o: OscillatorNode, when: number) {

@@ -1,5 +1,6 @@
 // オフラインでも開けるようにするサービスワーカー。
 // VERSION と PRECACHE はビルド時に vite.config.ts が書き込む（版ごとに全ファイルを前もって保存する）。
+// 新しい版は、古い版のページがすべて閉じるか、ページから 'skip-waiting' を受け取るまで待つ（古いページの部品を消さない）。
 // ページ本体はネット優先（更新をすぐ反映）、それ以外のファイルはキャッシュ優先（ファイル名に版の印が入っている）。
 const VERSION = 'dev';
 const PRECACHE = [];
@@ -12,7 +13,11 @@ self.addEventListener('install', (e) => {
       Promise.all(PRECACHE.map((u) => c.add(u).catch(() => undefined))),
     ),
   );
-  self.skipWaiting();
+  // 古い版のページが開いている間は待つ（ページの「開き直す」で切り替える）
+});
+
+self.addEventListener('message', (e) => {
+  if (e.data === 'skip-waiting') self.skipWaiting();
 });
 
 self.addEventListener('activate', (e) => {
