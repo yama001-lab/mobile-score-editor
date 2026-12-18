@@ -16,7 +16,13 @@ export interface TimeSignature {
 }
 
 export type Clef = 'treble' | 'bass' | 'alto';
-export type Instrument = 'piano' | 'synth';
+export type Instrument = 'piano' | 'synth' | 'organ' | 'strings' | 'guitar' | 'flute' | 'bass';
+
+/** 選べる音色と画面に出す名前（並び順もこのまま） */
+export const INSTRUMENTS: [Instrument, string][] = [
+  ['piano', 'ピアノ'], ['organ', 'オルガン'], ['strings', '弦楽器'], ['flute', 'フルート'],
+  ['guitar', 'ギター'], ['bass', 'ベース'], ['synth', '電子音'],
+];
 
 /**
  * 音符・休符に付ける文字（歌詞・コードネーム・譜表の上の文字）。どれも省略できる。

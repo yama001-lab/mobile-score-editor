@@ -24,6 +24,7 @@
     <div class="transport">
       <button id="btn-rewind" class="tb icon-only" data-icon="rewind" title="先頭へ戻る" aria-label="先頭へ戻る"></button>
       <button id="btn-play" class="tb play" data-icon="play" title="カーソルのある小節から再生／停止 (スペース)"><span>再生</span></button>
+      <button id="btn-metronome" class="tb icon-only" data-icon="metronome" title="メトロノーム・カウント" aria-label="メトロノーム" aria-haspopup="menu"></button>
       <button id="btn-sound" class="tb icon-only" data-icon="soundOn" title="鍵盤や入力の音を鳴らす" aria-label="確認音"></button>
     </div>
     <div class="tb-right">
@@ -46,6 +47,11 @@
       <button id="btn-zoom-in" class="zb" data-icon="zoomIn" title="拡大" aria-label="拡大"></button>
     </div>
     <div id="toast" class="toast" role="status" hidden></div>
+    <div id="update-banner" class="backup-banner" role="status" hidden>
+      <span>新しい版のアプリが届きました。開き直すと使えます。</span>
+      <button type="button" id="btn-update-reload" class="pb primary">開き直す</button>
+      <button type="button" id="btn-update-later" class="pb">あとで</button>
+    </div>
     <div id="backup-banner" class="backup-banner" role="status" hidden>
       <span id="backup-banner-text"></span>
       <button type="button" id="btn-banner-backup" class="pb primary">今すぐバックアップ</button>
@@ -72,6 +78,7 @@
         <div class="group" id="durations" aria-label="音の長さ"></div>
         <div class="group">
           <button id="btn-dot" class="tool" data-icon="dot" title="付点 (.)"><span>付点</span></button>
+          <button id="btn-dot2" class="tool" data-icon="dot2" title="複付点 (,)"><span>複付点</span></button>
           <button id="btn-rest" class="tool" data-icon="rest" title="休符を入れる (0)"><span>休符</span></button>
           <button id="btn-tie" class="tool" data-icon="tie" title="タイ (T)。入力モードでは直前の音と同じ高さの音をタイでつないで足す"><span>タイ</span></button>
           <button id="btn-tuplet" class="tool" data-icon="tuplet" title="連符（3連符など）。入力モードでは今の音価の長さで、選択モードでは選んだ音の長さで作る (Ctrl+3 など)" aria-haspopup="menu"><span>連符</span></button>
@@ -129,6 +136,11 @@
     <button role="menuitem" id="btn-meter">曲全体の拍子・調号…</button>
   </div>
 
+  <div id="metronome-menu" class="menu" role="menu" hidden>
+    <button role="menuitemcheckbox" id="btn-metro-on">メトロノームを鳴らす</button>
+    <button role="menuitemcheckbox" id="btn-metro-count">1小節カウントしてから始める</button>
+  </div>
+
   <div id="tuplet-menu" class="menu" role="menu" hidden>
     <button role="menuitem" data-tuplet="3">3連符</button>
     <button role="menuitem" data-tuplet="5">5連符</button>
@@ -166,6 +178,8 @@
         <button type="button" id="btn-export-pdf" class="pb">PDFに書き出す</button>
         <button type="button" id="btn-export-json" class="pb">楽譜ファイル（.json）に保存</button>
         <button type="button" id="btn-export-musicxml" class="pb">MusicXMLに書き出す</button>
+        <button type="button" id="btn-export-midi" class="pb">MIDI（.mid）に書き出す</button>
+        <button type="button" id="btn-shortcuts" class="pb">キーボード操作の一覧</button>
       </div>
       <div class="row end"><button class="pb">閉じる</button></div>
     </form>
@@ -317,6 +331,31 @@
     </form>
   </dialog>
 
+  <dialog id="dlg-shortcuts">
+    <form method="dialog" class="dlg">
+      <h2>キーボード操作（外付けキーボード）</h2>
+      <table class="shortcuts">
+        <tr><th>A〜G</th><td>その音名の音を入れる（Shift で和音に足す）</td></tr>
+        <tr><th>7 6 5 4 3 2</th><td>全・2分・4分・8分・16分・32分</td></tr>
+        <tr><th>. ／ ,</th><td>付点／複付点</td></tr>
+        <tr><th>0</th><td>休符</td></tr>
+        <tr><th>T</th><td>タイ</td></tr>
+        <tr><th>S</th><td>スラー</td></tr>
+        <tr><th>+ − =</th><td>♯ ♭ ♮</td></tr>
+        <tr><th>↑ ↓</th><td>半音上げる・下げる（Shift でオクターブ）</td></tr>
+        <tr><th>← →</th><td>前・次の音へ（Shift で範囲を広げる）</td></tr>
+        <tr><th>Delete</th><td>削除</td></tr>
+        <tr><th>N ／ P ／ Esc</th><td>入力モード／手書き／選択に戻る</td></tr>
+        <tr><th>Ctrl+2〜6</th><td>連符</td></tr>
+        <tr><th>Ctrl+Z ／ Ctrl+Y</th><td>元に戻す／やり直し</td></tr>
+        <tr><th>Ctrl+C X V A</th><td>コピー・切り取り・貼り付け・すべて選択</td></tr>
+        <tr><th>スペース</th><td>再生／停止</td></tr>
+        <tr><th>?</th><td>この一覧</td></tr>
+      </table>
+      <div class="row end"><button value="ok" class="pb primary">閉じる</button></div>
+    </form>
+  </dialog>
+
   <dialog id="dlg-pen-help">
     <form method="dialog" class="dlg">
       <h2>手書きの書き方</h2>
@@ -366,7 +405,7 @@
         <button type="button" id="btn-add-treble" class="pb">＋ ト音譜表</button>
         <button type="button" id="btn-add-bass" class="pb">＋ ヘ音譜表</button>
       </div>
-      <p class="note">音色は譜表ごとに「ピアノ」か「電子音」を選べます。</p>
+      <p class="note">音色は譜表ごとに選べます（ピアノ・オルガン・弦楽器・フルート・ギター・ベース・電子音）。</p>
       <div class="row end">
         <button value="cancel" class="pb">キャンセル</button>
         <button value="ok" id="btn-settings-ok" class="pb primary">適用</button>

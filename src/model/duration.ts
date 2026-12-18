@@ -29,7 +29,11 @@ export function decompose(ticks: number): DurationValue[] {
   let rest = ticks;
   while (rest >= BASE_TICKS['32']) {
     let found: DurationValue | null = null;
+    // 残りがちょうど複付点の長さなら1つで書く（例: 4分の複付点 = 840）
     for (const d of DURATION_TYPES) {
+      if (d !== '32' && d !== '16' && ticksOf(d, 2) === rest) { found = { duration: d, dots: 2 }; break; }
+    }
+    if (!found) for (const d of DURATION_TYPES) {
       if (d !== '32' && ticksOf(d, 1) <= rest) { found = { duration: d, dots: 1 }; break; }
       if (BASE_TICKS[d] <= rest) { found = { duration: d, dots: 0 }; break; }
     }

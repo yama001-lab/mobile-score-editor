@@ -1,7 +1,9 @@
 /** 楽譜を「いつ・どの高さを・どれだけ鳴らすか」の一覧にする。音は出さないので単体テストできる。 */
 import { PPQ } from '../model/duration';
 import { toMidi } from '../model/pitch';
-import { Instrument, Score, VOICE_COUNT, capacityAt, eventTicks, playOrder, tempoAt, voiceEvents } from '../model/score';
+import {
+  Instrument, Score, TimeSignature, VOICE_COUNT, capacityAt, eventTicks, measureCapacity, playOrder, tempoAt, timeSigAt, voiceEvents,
+} from '../model/score';
 import { ottavaShifts, resolveSpanners } from '../model/marks';
 import { DynamicsTrack, fermataPauses, graceTimes, noteVelocity, shortenFor } from './expression';
 
@@ -24,11 +26,26 @@ export interface ScheduledMark {
   eventIndex: number;
 }
 
+/** メトロノームの1拍 */
+export interface ScheduledBeat {
+  time: number;
+  /** 小節の頭（強く鳴らす） */
+  accent: boolean;
+}
+
 export interface Schedule {
   notes: ScheduledNote[];
   marks: ScheduledMark[];
+  /** メトロノームの拍（演奏順） */
+  beats: ScheduledBeat[];
   /** 全体の長さ（秒） */
   length: number;
+}
+
+/** メトロノームで数える1拍のティック（6/8・9/8・12/8 などは付点4分で数える） */
+export function beatUnitTicks(ts: TimeSignature): number {
+  const unit = (PPQ * 4) / ts.beatType;
+  return ts.beatType >= 8 && ts.beats % 3 === 0 && ts.beats > 3 ? unit * 3 : unit;
 }
 
 export function secondsPerTick(tempo: number) {
@@ -66,6 +83,17 @@ export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
 
   const notes: ScheduledNote[] = [];
   const marks: ScheduledMark[] = [];
+  // メトロノーム：小節の頭からの拍。弱起の小節は小節の終わりにそろえて数える
+  const beats: ScheduledBeat[] = [];
+  order.forEach((mi, k) => {
+    const ts = timeSigAt(score, mi);
+    const unit = beatUnitTicks(ts);
+    const cap = capacityAt(score, mi);
+    const offset = Math.max(0, measureCapacity(ts) - cap);
+    for (let pos = Math.ceil(offset / unit) * unit; pos < offset + cap; pos += unit) {
+      beats.push({ time: timeAt(k, pos - offset), accent: pos === 0 });
+    }
+  });
   // オクターブ記号：書いた高さから鳴らす高さへのずれ
   const shifts = ottavaShifts(score);
   // ペダル：音符・休符が鳴った時刻（リピートで何度も鳴るので並び）。あとでペダルの区間を求める
@@ -152,5 +180,5 @@ export function buildSchedule(score: Score, fromMeasure = 0): Schedule {
   }
   notes.sort((a, b) => a.time - b.time);
   marks.sort((a, b) => a.time - b.time || a.partIndex - b.partIndex);
-  return { notes, marks, length };
+  return { notes, marks, beats, length };
 }

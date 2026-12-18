@@ -11,6 +11,7 @@ const head = (filled: boolean, cx = 9.5, cy = 17.5) =>
 const stem = '<path d="M12.9 16.6V3.5"/>';
 const flag1 = '<path d="M12.9 3.5c.4 3 4.6 3.6 4.4 8"/>';
 const flag2 = '<path d="M12.9 7.5c.4 3 4.6 3.6 4.4 8"/>';
+const flag3 = '<path d="M12.9 11c.4 2.4 3.8 2.9 3.6 6.4"/>';
 
 export const ICONS = {
   w: svg('<ellipse cx="12" cy="12" rx="6.2" ry="4.2" stroke-width="2"/><ellipse cx="12" cy="12" rx="1.9" ry="3.4" transform="rotate(35 12 12)" fill="currentColor" stroke="none"/>'),
@@ -18,6 +19,8 @@ export const ICONS = {
   q: svg(head(true) + stem),
   '8': svg(head(true) + stem + flag1),
   '16': svg(head(true) + stem + flag1 + flag2),
+  '32': svg(head(true) + '<path d="M12.9 16.6V2.5"/>' + '<path d="M12.9 2.5c.4 2.4 3.8 2.9 3.6 6.4"/><path d="M12.9 6.2c.4 2.4 3.8 2.9 3.6 6.4"/>' + flag3),
+  dot2: svg(head(true, 7.5) + '<path d="M10.9 16.6V3.5"/><circle cx="15" cy="16.5" r="1.6" fill="currentColor" stroke="none"/><circle cx="19.6" cy="16.5" r="1.6" fill="currentColor" stroke="none"/>'),
   dot: svg(head(true, 8.5) + '<path d="M11.9 16.6V3.5"/><circle cx="17.5" cy="16.5" r="1.7" fill="currentColor" stroke="none"/>'),
   rest: svg('<path d="M9.5 3.5l4.6 5.2-3.4 4 4.4 5.1c-2.6-1.4-5.4-.6-3.4 2.8" stroke-width="2.1"/>'),
   tie: svg(head(true, 6, 15) + head(true, 18, 15) + '<path d="M5 10.5q7-5 14 0"/>'),
@@ -43,6 +46,7 @@ export const ICONS = {
   stop: svg('<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>'),
   rewind: svg('<path d="M6 5v14"/><path d="M19 5.5v13L8.5 12z" fill="currentColor"/>'),
   soundOn: svg('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" fill-opacity=".15"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/>'),
+  metronome: svg('<path d="M9 3.5h6l3.5 17h-13z" fill="currentColor" fill-opacity=".12"/><path d="M7 15.5h10M12 14.5l5-9"/>'),
   soundOff: svg('<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" fill-opacity=".15"/><path d="M16 9.5l5 5m0-5l-5 5"/>'),
   undo: svg('<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>'),
   redo: svg('<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>'),

@@ -122,7 +122,15 @@ export class Editor {
     this.range = null;
     this.rangeAnchor = null;
     const before = JSON.stringify({ score: this.score, cursor: this.cursor, sel: this.selectedId });
-    fn();
+    try {
+      fn();
+    } catch (err) {
+      // 途中で失敗した操作は丸ごと取り消し、楽譜を壊れたまま残さない
+      this.restore(before);
+      this.coalesceToken = null;
+      this.emit('view');
+      throw err;
+    }
     this.score.updatedAt = Date.now();
     this.undoStack.push(before);
     if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift();
@@ -180,8 +188,9 @@ export class Editor {
     else this.emit('view');
   }
 
-  toggleDot() {
-    this.inputDots = this.inputDots ? 0 : 1;
+  /** 付点（count=1）・複付点（count=2）を付け外しする */
+  toggleDot(count = 1) {
+    this.inputDots = this.inputDots === count ? 0 : count;
     if (this.mode === 'select' && this.selectedId && !this.range) {
       const sel = this.selected;
       if (sel) this.setSelectedDuration(sel.duration, this.inputDots);
