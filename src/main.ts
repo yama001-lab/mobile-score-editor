@@ -21,10 +21,12 @@ import { applyRecognized, staffOf } from './handwriting/apply';
 import { Stroke, boxOf, clusterStrokes, recognizeCluster } from './handwriting/recognize';
 import { TextEntry } from './ui/text-entry';
 import { TextHit } from './render/texts';
-import { deleteScore, lastScoreId, listScores, loadScore, migrate, saveScore } from './storage/local';
+import {
+  deleteScore, initStorage, lastScoreId, listScores, loadScore, migrate, onStorageError, saveScore, storageBackend, usageBytes,
+} from './storage/local';
 import {
   BackupState, LOCAL_LIMIT_BYTES, PersistState, backupAll, backupFileName, changedSinceBackup, isQuotaError,
-  isStandalone, localUsageBytes, parseBackup, requestPersist, restoreBackup, saveFileToDevice, shouldRemindBackup,
+  isStandalone, parseBackup, requestPersist, restoreBackup, saveFileToDevice, shouldRemindBackup,
 } from './storage/backup';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -36,6 +38,8 @@ function initialScore(): Score {
 }
 
 applyIcons();
+// 保存先（IndexedDB）を開き、全曲を読み込んでから始める
+await initStorage();
 const editor = new Editor(initialScore());
 const scoreEl = $('#score');
 const wrap = $('#score-wrap');
@@ -212,6 +216,18 @@ function flushSave() {
 window.addEventListener('pagehide', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
 const statusEl = $('#save-status');
+function reportSaveError(err: unknown) {
+  statusEl.textContent = '保存できませんでした';
+  statusEl.classList.add('error');
+  if (!saveErrorShown) {
+    saveErrorShown = true;
+    showBackupBanner(isQuotaError(err)
+      ? 'ブラウザの保存場所がいっぱいで保存できません。バックアップを取ってから、使わない楽譜を消してください。'
+      : 'この楽譜をブラウザに保存できませんでした。念のためバックアップを取ってください。');
+  }
+}
+// IndexedDB への書き込みはあとから失敗が分かる
+onStorageError(reportSaveError);
 editor.onChange((reason) => {
   requestRender();
   if (reason === 'score') {
@@ -224,14 +240,7 @@ editor.onChange((reason) => {
         statusEl.textContent = '保存済み';
         statusEl.classList.remove('error');
       } catch (err) {
-        statusEl.textContent = '保存できませんでした';
-        statusEl.classList.add('error');
-        if (!saveErrorShown) {
-          saveErrorShown = true;
-          showBackupBanner(isQuotaError(err)
-            ? 'ブラウザの保存場所がいっぱいで保存できません。バックアップを取ってから、使わない楽譜を消してください。'
-            : 'この楽譜をブラウザに保存できませんでした。念のためバックアップを取ってください。');
-        }
+        reportSaveError(err);
       }
     }, 400);
   }
@@ -796,9 +805,12 @@ function updateBackupStatus() {
     : 'まだバックアップしていません。');
   if (persistState === 'persisted') lines.push('ブラウザに「消さないで」と頼んであります。');
   else if (!isStandalone()) lines.push('Safari では、しばらく開かないとデータが消えることがあります。共有メニューの「ホーム画面に追加」から開くと消えにくくなります。');
-  const used = localUsageBytes();
-  const ratio = used / LOCAL_LIMIT_BYTES;
-  if (ratio > 0.1) lines.push(`保存場所の使用量：約${(used / 1024 / 1024).toFixed(1)}MB／5MB`);
+  const used = usageBytes();
+  const ratio = storageBackend() === 'localstorage' ? used / LOCAL_LIMIT_BYTES : 0;
+  if (storageBackend() === 'localstorage') {
+    lines.push('このブラウザでは容量の小さい保存場所（約5MB）しか使えません。こまめにバックアップしてください。');
+    if (ratio > 0.1) lines.push(`保存場所の使用量：約${(used / 1024 / 1024).toFixed(1)}MB／5MB`);
+  } else if (used > 1024 * 1024) lines.push(`保存している楽譜：約${(used / 1024 / 1024).toFixed(1)}MB`);
   el.textContent = lines.join('\n');
   el.style.whiteSpace = 'pre-line';
   el.classList.toggle('warn', !st.backupAt || changed > 0 || ratio > 0.8);
