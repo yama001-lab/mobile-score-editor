@@ -3,7 +3,7 @@ import { Editor, Mode } from './editor/editor';
 import { DURATION_LABELS, DurationType } from './model/duration';
 import { keyLabelJa, Step, toMidi } from './model/pitch';
 import {
-  Clef, INSTRUMENTS, Instrument, JumpKind, Score, createScore, uid, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
+  Clef, INSTRUMENTS, Instrument, JumpKind, Score, createScore, extractParts, uid, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
   timeSigAt, timeSigChangeAt,
 } from './model/score';
 import { Player } from './audio/player';
@@ -145,6 +145,7 @@ function updatePalette() {
   $('#btn-dot').classList.toggle('on', editor.inputDots === 1);
   $('#btn-dot2').classList.toggle('on', editor.inputDots === 2);
   $('#btn-chord').classList.toggle('on', editor.chordMode);
+  $('#btn-insert').classList.toggle('on', editor.insertMode);
   $('#btn-tuplet').classList.toggle('on', editor.inTuplet);
   // 入力モードのタイは「直前の音とタイでつないで足す」なので、選択がなくても押せる
   $('#btn-tie').classList.toggle('on', !!(isNote && sel.tie));
@@ -249,6 +250,7 @@ function reportSaveError(err: unknown) {
 onStorageError(reportSaveError);
 editor.onChange((reason) => {
   requestRender();
+  if (editor.lastNotice) { toast(editor.lastNotice); editor.lastNotice = null; }
   if (reason === 'score') {
     statusEl.textContent = '保存中…';
     clearTimeout(saveTimer);
@@ -522,6 +524,10 @@ document.querySelectorAll<HTMLButtonElement>('[data-voice]').forEach((b) =>
   }));
 on('#btn-dot', () => editor.toggleDot());
 on('#btn-dot2', () => editor.toggleDot(2));
+on('#btn-insert', () => {
+  editor.toggleInsertMode();
+  toast(editor.insertMode ? '挿入：入れた音のぶん、後ろの音をずらします' : '上書き：入れた音で、その位置の音を置き換えます');
+});
 on('#btn-rest', () => editor.inputRest());
 on('#btn-tie', () => { editor.toggleTie(); previewSelected(); });
 on('#btn-chord', () => editor.toggleChordMode());
@@ -563,14 +569,17 @@ on('#btn-zoom-out', () => setZoom(zoom / 1.15));
 on('#zoom-label', () => setZoom(1));
 
 let exporting = false;
-async function exportPdfNow() {
+async function exportPdfNow(partIndices?: number[]) {
   if (exporting) return;
   exporting = true;
   const label = $('#btn-pdf span');
   label.textContent = '作成中…';
   try {
     const { exportPdf } = await import('./export/pdf');
-    await exportPdf(editor.score);
+    if (partIndices) {
+      const names = partIndices.map((i) => partName(i));
+      await exportPdf(extractParts(editor.score, partIndices), { partLabel: names.join('・') });
+    } else await exportPdf(editor.score);
   } catch (e) {
     alert('PDFを作れませんでした: ' + (e as Error).message);
   } finally {
@@ -578,7 +587,38 @@ async function exportPdfNow() {
     label.textContent = 'PDF';
   }
 }
-on('#btn-pdf', exportPdfNow);
+on('#btn-pdf', () => exportPdfNow());
+
+// ---------- パート譜 ----------
+
+const CLEF_JA: Record<Clef, string> = { treble: 'ト音記号', bass: 'ヘ音記号', alto: 'ハ音記号' };
+function partName(i: number) {
+  const p = editor.score.parts[i];
+  return p?.name?.trim() || `譜表${i + 1}`;
+}
+const dlgParts = $<HTMLDialogElement>('#dlg-parts');
+on('#btn-export-parts', () => {
+  const box = $('#parts-choices');
+  box.innerHTML = '';
+  editor.score.parts.forEach((p, i) => {
+    const label = document.createElement('label');
+    label.className = 'check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = String(i);
+    cb.checked = i === 0;
+    label.append(cb, ` ${partName(i)}（${CLEF_JA[p.clef]}）`);
+    box.appendChild(label);
+  });
+  if (dlgList.open) dlgList.close();
+  dlgParts.showModal();
+});
+on('#btn-parts-pdf', () => {
+  const picked = [...document.querySelectorAll<HTMLInputElement>('#parts-choices input:checked')].map((c) => Number(c.value));
+  if (!picked.length) { alert('譜表を1つ以上選んでください'); return; }
+  dlgParts.close();
+  void exportPdfNow(picked);
+});
 
 // ---------- 小節メニュー ----------
 
@@ -675,6 +715,7 @@ document.addEventListener('keydown', (e) => {
   if (DURATION_KEYS[k]) { editor.setInputDuration(DURATION_KEYS[k]); return; }
   switch (k) {
     case 'n': case 'N': setMode(editor.mode === 'input' ? 'select' : 'input'); break;
+    case 'i': case 'I': editor.toggleInsertMode(); break;
     case 'p': case 'P': setMode(editor.mode === 'pen' ? 'input' : 'pen'); break;
     case 'Escape': if (editor.range) editor.clearRange(); else setMode('select'); break;
     case '.': editor.toggleDot(); break;
@@ -931,7 +972,7 @@ for (let f = -7; f <= 7; f++) {
   const label = f === 0 ? '調号なし（ハ長調／イ短調）' : `${Math.abs(f)}${f > 0 ? '♯' : '♭'}（${keyLabelJa(f)}）`;
   keySel.add(new Option(label, String(f)));
 }
-let pendingClefs: { clef: Clef; instrument: Instrument; remove: boolean; isNew: boolean }[] = [];
+let pendingClefs: { clef: Clef; instrument: Instrument; name: string; remove: boolean; isNew: boolean }[] = [];
 
 function renderPartList() {
   const ul = $('#part-list');
@@ -939,9 +980,14 @@ function renderPartList() {
   pendingClefs.forEach((p, i) => {
     if (p.remove) return;
     const li = document.createElement('li');
-    const label = document.createElement('span');
+    const label = document.createElement('input');
+    label.className = 'part-name';
     label.style.flex = '1';
-    label.textContent = `譜表 ${i + 1}${p.isNew ? '（追加）' : ''}`;
+    label.value = p.name;
+    label.placeholder = `譜表 ${i + 1}${p.isNew ? '（追加）' : ''}`;
+    label.title = '譜表の名前（パート譜の見出しなど）';
+    label.setAttribute('aria-label', `譜表 ${i + 1} の名前`);
+    label.addEventListener('input', () => (p.name = label.value));
     const sel = document.createElement('select');
     [['treble', 'ト音記号'], ['bass', 'ヘ音記号'], ['alto', 'ハ音記号（アルト）']].forEach(([v, t]) => sel.add(new Option(t, v)));
     sel.value = p.clef;
@@ -972,13 +1018,13 @@ function openSettings() {
   $<HTMLSelectElement>('#set-beattype').value = String(s.timeSignature.beatType);
   keySel.value = String(s.keyFifths);
   perSystemSel.value = String(s.layout?.measuresPerSystem ?? 0);
-  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, remove: false, isNew: false }));
+  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, name: p.name, remove: false, isNew: false }));
   renderPartList();
   dlgSet.showModal();
 }
 on('#btn-settings', openSettings);
-on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', remove: false, isNew: true }); renderPartList(); });
-on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', name: '', remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', name: '', remove: false, isNew: true }); renderPartList(); });
 
 dlgSet.addEventListener('close', () => {
   if (dlgSet.returnValue !== 'ok') return;
@@ -1012,6 +1058,7 @@ dlgSet.addEventListener('close', () => {
     if (!p.isNew && editor.score.parts[i] && editor.score.parts[i].clef !== p.clef) editor.setPartClef(i, p.clef);
     if (p.isNew) editor.addPart(p.clef);
     if (editor.score.parts[i] && editor.score.parts[i].instrument !== p.instrument) editor.setPartInstrument(i, p.instrument);
+    if (editor.score.parts[i] && p.name.trim()) editor.setPartName(i, p.name.trim());
   });
 });
 

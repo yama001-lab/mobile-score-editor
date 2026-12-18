@@ -883,3 +883,19 @@ export function playOrder(score: Score): number[] {
   }
   return order;
 }
+
+/**
+ * パート譜：選んだ譜表だけの楽譜を作る（元の楽譜は変えない）。小節ごとの記号・テンポはそのまま、
+ * スラーなどは残した譜表の音どうしのものだけ残す。indices は元の譜表の番号（並びは元の順）。
+ */
+export function extractParts(score: Score, indices: number[]): Score {
+  const keep = [...new Set(indices)].filter((i) => i >= 0 && i < score.parts.length).sort((a, b) => a - b);
+  if (!keep.length) throw new Error('譜表を1つ以上選んでください');
+  const copy: Score = JSON.parse(JSON.stringify(score));
+  copy.parts = keep.map((i) => copy.parts[i]);
+  if (copy.spanners) {
+    const ids = new Set(copy.parts.flatMap((p) => p.measures.flatMap((m) => measureEvents(m).map((e) => e.id))));
+    copy.spanners = copy.spanners.filter((sp) => ids.has(sp.from) && ids.has(sp.to));
+  }
+  return copy;
+}

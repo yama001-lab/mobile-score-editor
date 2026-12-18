@@ -1,4 +1,5 @@
 /** Score → MusicXML（score-partwise 3.1）。MuseScore などほかの楽譜ソフトへ持っていくため。 */
+import { GM_PROGRAM } from './midi';
 import { DurationType, PPQ } from '../model/duration';
 import { Pitch } from '../model/pitch';
 import {
@@ -48,7 +49,10 @@ export function toMusicXml(score: Score): string {
   if (score.composer) out.push(`<creator type="composer">${esc(score.composer)}</creator>`);
   out.push('<encoding><software>mobile-score-editor</software></encoding></identification>');
   out.push('<part-list>');
-  score.parts.forEach((p, i) => out.push(`<score-part id="P${i + 1}"><part-name>${esc(p.name)}</part-name></score-part>`));
+  score.parts.forEach((p, i) => out.push(`<score-part id="P${i + 1}"><part-name>${esc(p.name)}</part-name>`
+    + `<score-instrument id="P${i + 1}-I1"><instrument-name>${esc(p.name)}</instrument-name></score-instrument>`
+    + `<midi-instrument id="P${i + 1}-I1"><midi-channel>${(i >= 9 ? i + 1 : i) % 16 + 1}</midi-channel><midi-program>${(GM_PROGRAM[p.instrument] ?? 0) + 1}</midi-program></midi-instrument>`
+    + `</score-part>`));
   out.push('</part-list>');
 
   const marks: MarksXml = marksXml(score);

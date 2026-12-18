@@ -17,7 +17,7 @@ import { Interval, transposeKey, transposePitch } from '../model/transpose';
 import { Articulation, Dynamic, SpannerKind } from '../model/score';
 import { setDynamicOn, toggleArticulationOn, toggleSpannerAt } from '../model/marks';
 import {
-  Clip, RangeSel, clearRange, eventSpan, extractRange, pasteClip, rangeEnds, rangeEventIds, rangeNotes,
+  Clip, RangeSel, clearRange, eventSpan, extractRange, insertEvents, locateTick, pasteClip, rangeEnds, rangeEventIds, rangeNotes,
 } from './range';
 import { lyricOf, setLyricOn } from '../model/texts';
 
@@ -46,6 +46,10 @@ export class Editor {
   inputDots = 0;
   /** 入力した音を、選択中の音符に和音として重ねる */
   chordMode = false;
+  /** 挿入：入れた音のぶん、後ろの音をずらす（オフなら上書き） */
+  insertMode = false;
+  /** 挿入できなかった理由（画面で知らせる） */
+  lastNotice: string | null = null;
   cursor: Cursor = { partIndex: 0, measureIndex: 0, eventIndex: 0 };
   selectedId: string | null = null;
   /** 和音の中で操作対象にする音の番号 */
@@ -195,6 +199,11 @@ export class Editor {
       const sel = this.selected;
       if (sel) this.setSelectedDuration(sel.duration, this.inputDots);
     } else this.emit('view');
+  }
+
+  toggleInsertMode() {
+    this.insertMode = !this.insertMode;
+    this.emit('view');
   }
 
   toggleChordMode() {
@@ -385,7 +394,54 @@ export class Editor {
   }
 
   private placeAtCursor(pitches: Pitch[] | null) {
+    if (this.insertMode && this.insertAtCursor(pitches)) return;
     this.mutate(() => this.placeAtCursorRaw(pitches));
+  }
+
+  /** 入力位置の曲頭からのティック */
+  private cursorTick(): number {
+    const c = this.cursor;
+    const m = this.score.parts[c.partIndex]?.measures[c.measureIndex];
+    let t = measureStartTick(this.score, c.measureIndex);
+    if (!m) return t;
+    const voice = c.voice ?? 0;
+    const events = voiceEvents(m, voice).length ? voiceEvents(m, voice) : m.events;
+    for (let i = 0; i < Math.min(c.eventIndex, events.length); i++) t += eventTicks(events[i]);
+    return t;
+  }
+
+  /**
+   * 挿入モードで音（休符）を入れる。後ろの音はずらす。連符の中、またはずらすと連符が小節線をまたぐときは false
+   * （連符の中は上書きで入れ、またぐときは知らせて何もしない）。
+   */
+  private insertAtCursor(pitches: Pitch[] | null): boolean {
+    const { partIndex, measureIndex, eventIndex } = this.cursor;
+    const voice = this.voice;
+    const m = this.score.parts[partIndex]?.measures[measureIndex];
+    if (m && voiceEvents(m, voice)[eventIndex]?.tuplet) return false;
+    const start = this.cursorTick();
+    const ev: MusicEvent = pitches ? makeNote(pitches, this.inputDuration, this.inputDots) : makeRest(this.inputDuration, this.inputDots);
+    const len = eventTicks(ev);
+    let ok = true;
+    this.mutate(() => {
+      const written = insertEvents(this.score, partIndex, voice, start, [ev]);
+      if (!written) { ok = false; return; }
+      let loc = locateTick(this.score, partIndex, voice, start + len);
+      if (loc.measureIndex >= this.score.parts[partIndex].measures.length) {
+        this.ensureMeasure(loc.measureIndex);
+        loc = { measureIndex: loc.measureIndex, eventIndex: 0 };
+      }
+      this.cursor = voice ? { partIndex, ...loc, voice } : { partIndex, ...loc };
+      this.selectedId = written[0]?.id ?? null;
+      this.selectedPitchIndex = 0;
+    });
+    if (!ok) {
+      // 何も変わっていないので、元に戻す履歴も積まない
+      this.undoStack.pop();
+      this.lastNotice = 'ずらすと連符が小節線をまたぐため、挿入できませんでした';
+      this.emit('view');
+    }
+    return true;
   }
 
   private placeAtCursorRaw(pitches: Pitch[] | null) {
@@ -1391,6 +1447,15 @@ export class Editor {
       this.score.parts.splice(index, 1);
       this.cursor = { partIndex: 0, measureIndex: this.cursor.measureIndex, eventIndex: 0 };
       this.selectedId = null;
+    });
+  }
+
+  /** 譜表の名前（パート譜の見出しやMusicXML・MIDIのパート名に使う） */
+  setPartName(index: number, name: string) {
+    const part = this.score.parts[index];
+    if (!part || part.name === name) return;
+    this.mutate(() => {
+      part.name = name;
     });
   }
 

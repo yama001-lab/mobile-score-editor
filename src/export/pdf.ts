@@ -3,6 +3,12 @@ import { Score } from '../model/score';
 import { layoutSystems, paginate, renderPage } from '../render/render';
 import { encodeScore } from '../import/embed';
 import { TextItem, cssFont } from '../render/texts';
+import { saveFileToDevice } from '../storage/backup';
+
+export interface PdfOptions {
+  /** パート譜のとき、左上に書く譜表の名前 */
+  partLabel?: string;
+}
 
 const PAGE_W = 794; // A4 を 96dpi で表した幅
 const PAGE_H = 1123;
@@ -10,7 +16,7 @@ const PT_W = 595.28;
 const PT_H = 841.89;
 const TOP = 40;
 
-function titleImage(score: Score): string {
+function titleImage(score: Score, partLabel?: string): string {
   const scale = 3;
   const canvas = document.createElement('canvas');
   canvas.width = PAGE_W * scale;
@@ -26,6 +32,11 @@ function titleImage(score: Score): string {
   if (score.composer) {
     g.textAlign = 'right';
     g.fillText(score.composer, PAGE_W - 24, TOP + 72);
+  }
+  if (partLabel) {
+    g.textAlign = 'left';
+    g.font = 'bold 15px "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif';
+    g.fillText(partLabel, 24, TOP + 8);
   }
   return canvas.toDataURL('image/png');
 }
@@ -51,7 +62,7 @@ function textImage(t: TextItem): { url: string; x: number; y: number; w: number;
   return { url: canvas.toDataURL('image/png'), x: t.x - pad, y: t.y - ascent - pad, w, h };
 }
 
-export async function exportPdf(score: Score): Promise<void> {
+export async function exportPdf(score: Score, pdfOpts: PdfOptions = {}): Promise<void> {
   const [{ jsPDF }] = await Promise.all([import('jspdf'), import('svg2pdf.js')]);
   const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait', compress: true });
   const opts = { width: PAGE_W, pageHeight: PAGE_H, drawTitle: false };
@@ -76,13 +87,15 @@ export async function exportPdf(score: Score): Promise<void> {
         const k = PT_W / PAGE_W;
         doc.addImage(img.url, 'PNG', img.x * k, img.y * k, img.w * k, img.h * k, undefined, 'FAST');
       }
-      if (i === 0) doc.addImage(titleImage(score), 'PNG', 0, 0, PT_W, (110 * PT_W) / PAGE_W, undefined, 'FAST');
+      if (i === 0) doc.addImage(titleImage(score, pdfOpts.partLabel), 'PNG', 0, 0, PT_W, (110 * PT_W) / PAGE_W, undefined, 'FAST');
       div.remove();
     }
     // 楽譜データを埋め込んでおき、このPDFを「取り込む」と元の楽譜に戻せるようにする
     doc.setProperties({ creator: 'mobile-score-editor', keywords: encodeScore(score) });
-    const name = (score.title || 'score').replace(/[\\/:*?"<>|]/g, '_') + '.pdf';
-    downloadBlob(doc.output('blob'), name);
+    const base = (score.title || 'score') + (pdfOpts.partLabel ? `（${pdfOpts.partLabel}）` : '');
+    const name = base.replace(/[\\/:*?"<>|]/g, '_') + '.pdf';
+    // iPad は共有シート（「"ファイル"に保存」・プリント・AirDrop）、それ以外はダウンロード
+    await saveFileToDevice(doc.output('blob'), name);
   } finally {
     holder.remove();
   }
@@ -94,14 +107,4 @@ function ptFontSizesToPx(svg: SVGSVGElement) {
     const m = /^([\d.]+)pt$/.exec(el.getAttribute('font-size') ?? '');
     if (m) el.setAttribute('font-size', `${(Number(m[1]) * 4) / 3}px`);
   });
-}
-
-function downloadBlob(blob: Blob, name: string) {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }

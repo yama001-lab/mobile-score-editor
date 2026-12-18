@@ -82,6 +82,7 @@
           <button id="btn-rest" class="tool" data-icon="rest" title="休符を入れる (0)"><span>休符</span></button>
           <button id="btn-tie" class="tool" data-icon="tie" title="タイ (T)。入力モードでは直前の音と同じ高さの音をタイでつないで足す"><span>タイ</span></button>
           <button id="btn-tuplet" class="tool" data-icon="tuplet" title="連符（3連符など）。入力モードでは今の音価の長さで、選択モードでは選んだ音の長さで作る (Ctrl+3 など)" aria-haspopup="menu"><span>連符</span></button>
+          <button id="btn-insert" class="tool" data-icon="insert" title="挿入 (I)：オンのあいだは、入れた音のぶん後ろの音を後ろへずらします（オフなら上書き）"><span>挿入</span></button>
           <button id="btn-chord" class="tool" data-icon="chord" title="和音：入れる音を直前の音に重ねる（鍵を押さえたまま別の鍵を押しても和音）"><span>和音</span></button>
         </div>
         <div class="group" id="voice-tools" aria-label="声部">
@@ -178,6 +179,7 @@
         <button type="button" id="btn-export-pdf" class="pb">PDFに書き出す</button>
         <button type="button" id="btn-export-json" class="pb">楽譜ファイル（.json）に保存</button>
         <button type="button" id="btn-export-musicxml" class="pb">MusicXMLに書き出す</button>
+        <button type="button" id="btn-export-parts" class="pb">パート譜（譜表を選んでPDF）</button>
         <button type="button" id="btn-export-midi" class="pb">MIDI（.mid）に書き出す</button>
         <button type="button" id="btn-shortcuts" class="pb">キーボード操作の一覧</button>
       </div>
@@ -331,6 +333,18 @@
     </form>
   </dialog>
 
+  <dialog id="dlg-parts">
+    <form method="dialog" class="dlg">
+      <h2>パート譜をPDFに書き出す</h2>
+      <p class="note">選んだ譜表だけでPDFを作ります。ピアノの右手と左手のように2つ選ぶと、大譜表のまま書き出します。</p>
+      <div id="parts-choices" class="parts-choices"></div>
+      <div class="row end">
+        <button value="cancel" class="pb">キャンセル</button>
+        <button type="button" id="btn-parts-pdf" class="pb primary">PDFに書き出す</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="dlg-shortcuts">
     <form method="dialog" class="dlg">
       <h2>キーボード操作（外付けキーボード）</h2>
@@ -340,6 +354,7 @@
         <tr><th>. ／ ,</th><td>付点／複付点</td></tr>
         <tr><th>0</th><td>休符</td></tr>
         <tr><th>T</th><td>タイ</td></tr>
+        <tr><th>I</th><td>挿入（後ろの音をずらす）と上書きの切り替え</td></tr>
         <tr><th>S</th><td>スラー</td></tr>
         <tr><th>+ − =</th><td>♯ ♭ ♮</td></tr>
         <tr><th>↑ ↓</th><td>半音上げる・下げる（Shift でオクターブ）</td></tr>
