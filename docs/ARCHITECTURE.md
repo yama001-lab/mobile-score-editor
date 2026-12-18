@@ -9,7 +9,7 @@
    Editor（src/editor/editor.ts） ── 元に戻す用のスナップショット
         │ 変更通知
         ├──▶ render（VexFlowでSVG描画） ──▶ 画面 / PDF
-        └──▶ storage（localStorageに自動保存。バックアップは src/storage/backup.ts）
+        └──▶ storage（IndexedDBに自動保存。バックアップは src/storage/backup.ts）
 ```
 
 楽譜データ（`src/model/score.ts`）は JSON にそのまま書ける形で、`schemaVersion` を持ちます。
@@ -34,6 +34,32 @@
 - 再生の順番は `playOrder()`（リピートと番号付きカッコをたどる）。`buildSchedule()` はこの順に鳴らす
 - 途中の拍子変更は `Editor.setTimeSignatureAt()`。その小節から次の拍子変更の手前までを引き直す
 - 途中の調号変更 `Editor.setKeyAt()` は音の高さを変えない
+
+### 保存先（`src/storage/local.ts`）
+
+- IndexedDB（データベース `mobile-score-editor`、ストア `scores`、行は `{ id, title, updatedAt, json }`）。
+  起動時に `initStorage()`（main.ts の top-level await）が全曲をメモリに読み込むので、`listScores()` / `loadScore()` / `saveScore()` は同期のまま使える。
+  書き込みは順番に IndexedDB へ流し、失敗は `onStorageError()` で知らせる。`flushStorage()` で書き込みを待てる
+- 以前の版が localStorage に置いた楽譜（`score-editor:score:*` と `score-editor:index`）は、`initStorage()` が IndexedDB へ移してから消す（同じ id は新しいほう）
+- 書き込みに失敗したら接続を開き直して1回やり直す（iPad は裏に回すと接続が切れる）。open は5秒で諦めて localStorage で始める（次の起動で移す）
+- 書いたら BroadcastChannel（`score-editor`）で知らせ、ほかのタブは `refreshStorage()` で読み直す。画面に戻ったときも読み直す。
+  開いている楽譜があちらで新しくなっていて、こちらに保存前の変更がなければ読み込む（main.ts の `pickUpExternal()`）
+- 削除はゴミ箱（`trashedAt`）。30日たったら起動時に `purgeTrash()` が消す。`listScores()` はゴミ箱を除く
+- IndexedDB が使えないときと `initStorage()` の前（単体テスト）は localStorage のまま。最後に開いた曲（`score-editor:last`）と画面の設定はいつも localStorage
+
+### 予期しないエラー
+
+- 元に戻す履歴（`Snapshot`）は小節ごとの JSON 文字列。直前の写しと同じ小節は同じ文字列を使い回すので、長い曲でも1回の操作で増えるのは変わった小節の分だけ。
+  元に戻す・やり直しでも `updatedAt` は今の時刻にする
+- `Editor.mutate()` は操作の途中で例外が出たら操作前の状態に戻してから投げ直す（楽譜を壊れたまま保存しない）
+- main.ts の `showError()` が window の error / unhandledrejection と描画の失敗を拾ってお知らせを出す
+
+### オフラインと更新（`public/sw.js`）
+
+- ビルドのあと `vite.config.ts` の `precacheList()` が、dist の全ファイルの一覧と版の印（中身のハッシュ）を sw.js に書き込む。
+  サービスワーカーは版ごとのキャッシュに全部を前もって入れ、古い版のキャッシュは消す
+- 新しい版は待機させ（`skipWaiting` しない）、画面上に「開き直す」を出す。押したら `skip-waiting` を送って切り替え、読み込み直す。
+  「あとで」の間は古い版のキャッシュが残るので、古いページの部品（PDF・取り込み）も読める
 
 ### 保存の安全策（`src/storage/backup.ts`）
 
@@ -75,6 +101,12 @@
 道具を足すときは `#palette` に `.group` を足すか、既存のグループに `button.tool`（アイコン＋短い名前）を足す。
 ポップアップのメニューは `#measure-menu` と同じ形で作れる。
 
+## 挿入・パート譜
+
+- 挿入は `range.ts` の `insertEvents()`：入力位置から後ろ（その譜表・声部）を取り出し、休符にしてから「入れた音＋取り出した音」を書き直す。
+  曲の終わりの休符は入れた長さまで捨てる。ずらすと連符が小節線をまたぐときは何もしない（`Editor.lastNotice` で知らせる）
+- パート譜は `extractParts()`（score.ts）で選んだ譜表だけの楽譜を作り、`exportPdf(score, { partLabel })` で書き出す
+
 ## 範囲選択とコピー・貼り付け
 
 - `src/editor/range.ts`：範囲は「パートの範囲 × 曲頭からのティック（start〜end）」（`RangeSel`）。
@@ -95,7 +127,9 @@
 - `src/input/keyboard.ts` の `PianoKeyboard` が `#input-panel` に鍵盤を描き、押された MIDI 番号を返す。
   `main.ts` が `editor.inputMidi(midi, chord)` を呼ぶ（他の鍵を押さえたまま押したら chord=true）
 - 再生は `src/audio/`。`buildSchedule()` が楽譜を秒単位の音の一覧にし（タイは1音にまとめる）、
-  `Player` が少し先までを Web Audio で予約していく。音色はパートの `instrument`（`piano` / `synth`）
+  `Player` が少し先までを Web Audio で予約していく。音色はパートの `instrument`（`INSTRUMENTS` の7種。合成のしかたは `synth.ts`）
+- メトロノームは `Schedule.beats`（`beatUnitTicks()`：x/8 で3の倍数の拍子は付点4分）、カウントは `countInBeats()`（負の時刻）。どちらも `playClick()`
+- MIDI 書き出し `src/export/midi.ts` は `buildSchedule()` の結果をそのまま音にする（曲頭のテンポで拍に直す）。音色は `GM_PROGRAM`
 
 ### ステップ3：五線への手書き入力（実装済み）
 - `src/handwriting/pen.ts` の `PenLayer`：手書きモード（`Mode` の `'pen'`）の間だけ `#score` の上に canvas を重ね、

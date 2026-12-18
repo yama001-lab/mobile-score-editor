@@ -241,7 +241,9 @@ function buildMeasure(score: Score, partIndex: number, measureIndex: number, opt
           else note.setKeyStyle(pi, { fillStyle: COLOR_SELECTED, strokeStyle: COLOR_SELECTED });
         }
       }
-      if (ev.dots && !(ev.kind === 'rest' && events.length === 1 && fullMeasure)) Dot.buildAndAttach([note], { all: true });
+      if (ev.dots && !(ev.kind === 'rest' && events.length === 1 && fullMeasure)) {
+        for (let d = 0; d < ev.dots; d++) Dot.buildAndAttach([note], { all: true });
+      }
       addTextSpacers(note, ev);
       if (inRange) note.setStyle({ fillStyle: COLOR_SELECTED, strokeStyle: COLOR_SELECTED });
       if (selected && ev.kind === 'rest') note.setStyle({ fillStyle: COLOR_SELECTED, strokeStyle: COLOR_SELECTED });

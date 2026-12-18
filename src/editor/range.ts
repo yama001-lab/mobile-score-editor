@@ -368,3 +368,63 @@ export function rangeEnds(score: Score, r: RangeSel): { first: string; last: str
   if (!top || !bottom) return null;
   return { first: top.ev.id, last: bottom.ev.id };
 }
+
+/**
+ * 挿入：パートの声部の start に events を入れ、そこから後ろの音を入れた長さだけ後ろへずらす（ほかのパートは動かさない）。
+ * 曲の終わりの休符は、ずらした分だけ詰めて使う（足りなければ小節を足す）。
+ * ずらすと連符が小節線をまたいでしまうときは何もせず null を返す。入れた音（分けたかけらを含む）を返す。
+ */
+export function insertEvents(score: Score, partIndex: number, voice: number, start: number, events: MusicEvent[]): MusicEvent[] | null {
+  const g = grid(score);
+  const part = score.parts[partIndex];
+  if (!part) return null;
+  const len = events.reduce((s, e) => s + eventTicks(e), 0);
+  if (len <= 0) return null;
+  const total = g.start(part.measures.length);
+  const tail = start < total ? extractVoice(clone(part), { partFrom: partIndex, partTo: partIndex, start, end: total }, g, voice) : [];
+  // 終わりの休符は、入れた長さのぶんまで捨てる（曲が際限なく伸びないように）
+  let trimmed = 0;
+  while (tail.length && tail[tail.length - 1].kind === 'rest' && trimmed < len) trimmed += eventTicks(tail.pop()!);
+  // ずらした先で連符が小節線をまたがないか
+  const tuplets = new Map<string, { from: number; to: number }>();
+  let t = start + len;
+  for (const ev of tail) {
+    const l = eventTicks(ev);
+    if (ev.tuplet) {
+      const r = tuplets.get(ev.tuplet.id) ?? { from: t, to: t + l };
+      r.to = t + l;
+      tuplets.set(ev.tuplet.id, r);
+    }
+    t += l;
+  }
+  for (const r of tuplets.values()) if (g.at(r.from) !== g.at(r.to - 1)) return null;
+  const end = t;
+  if (start < total) clearRange(score, { partFrom: partIndex, partTo: partIndex, start, end: total, voice });
+  ensureTicks(score, end);
+  const written = writeEvents(part, start, [...events, ...tail], g, voice);
+  for (let mi = g.at(start); mi <= g.at(Math.max(start, end - 1)); mi++) {
+    if (part.measures[mi]) normalizeMeasure(part.measures[mi], g.cap(mi));
+  }
+  // 分けたかけらは新しい id になるので、入れた長さの範囲で数える
+  let u = 0;
+  return written.filter((e) => {
+    const inside = u < len;
+    u += eventTicks(e);
+    return inside;
+  });
+}
+
+/** パートの声部で、曲頭からの tick にある音の位置（小節番号と音の番号）。小節の終わりなら次の小節の頭 */
+export function locateTick(score: Score, partIndex: number, voice: number, tick: number): { measureIndex: number; eventIndex: number } {
+  const g = grid(score);
+  const mi = g.at(tick);
+  const m = score.parts[partIndex]?.measures[mi];
+  if (!m) return { measureIndex: mi, eventIndex: 0 };
+  let u = g.start(mi);
+  const evs = voiceEvents(m, voice).length ? voiceEvents(m, voice) : m.events;
+  for (let i = 0; i < evs.length; i++) {
+    if (u >= tick) return { measureIndex: mi, eventIndex: i };
+    u += eventTicks(evs[i]);
+  }
+  return { measureIndex: mi + 1, eventIndex: 0 };
+}

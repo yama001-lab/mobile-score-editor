@@ -16,7 +16,13 @@ export interface TimeSignature {
 }
 
 export type Clef = 'treble' | 'bass' | 'alto';
-export type Instrument = 'piano' | 'synth';
+export type Instrument = 'piano' | 'synth' | 'organ' | 'strings' | 'guitar' | 'flute' | 'bass';
+
+/** 選べる音色と画面に出す名前（並び順もこのまま） */
+export const INSTRUMENTS: [Instrument, string][] = [
+  ['piano', 'ピアノ'], ['organ', 'オルガン'], ['strings', '弦楽器'], ['flute', 'フルート'],
+  ['guitar', 'ギター'], ['bass', 'ベース'], ['synth', '電子音'],
+];
 
 /**
  * 音符・休符に付ける文字（歌詞・コードネーム・譜表の上の文字）。どれも省略できる。
@@ -126,6 +132,8 @@ export interface Part {
   name: string;
   clef: Clef;
   instrument: Instrument;
+  /** 再生の音量（0〜1、0で消音）。省略時 1 */
+  volume?: number;
   measures: Measure[];
 }
 
@@ -876,4 +884,20 @@ export function playOrder(score: Score): number[] {
     i++;
   }
   return order;
+}
+
+/**
+ * パート譜：選んだ譜表だけの楽譜を作る（元の楽譜は変えない）。小節ごとの記号・テンポはそのまま、
+ * スラーなどは残した譜表の音どうしのものだけ残す。indices は元の譜表の番号（並びは元の順）。
+ */
+export function extractParts(score: Score, indices: number[]): Score {
+  const keep = [...new Set(indices)].filter((i) => i >= 0 && i < score.parts.length).sort((a, b) => a - b);
+  if (!keep.length) throw new Error('譜表を1つ以上選んでください');
+  const copy: Score = JSON.parse(JSON.stringify(score));
+  copy.parts = keep.map((i) => copy.parts[i]);
+  if (copy.spanners) {
+    const ids = new Set(copy.parts.flatMap((p) => p.measures.flatMap((m) => measureEvents(m).map((e) => e.id))));
+    copy.spanners = copy.spanners.filter((sp) => ids.has(sp.from) && ids.has(sp.to));
+  }
+  return copy;
 }

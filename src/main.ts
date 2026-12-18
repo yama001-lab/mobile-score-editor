@@ -3,7 +3,7 @@ import { Editor, Mode } from './editor/editor';
 import { DURATION_LABELS, DurationType } from './model/duration';
 import { keyLabelJa, Step, toMidi } from './model/pitch';
 import {
-  Clef, Instrument, JumpKind, Score, createScore, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
+  Clef, INSTRUMENTS, Instrument, JumpKind, Score, createScore, extractParts, measureStartTick, uid, keyAt, keyChangeAt, measureAttrsAt, measureCapacity, tempoAt, tempoMarkAt,
   timeSigAt, timeSigChangeAt,
 } from './model/score';
 import { Player } from './audio/player';
@@ -21,10 +21,13 @@ import { applyRecognized, staffOf } from './handwriting/apply';
 import { Stroke, boxOf, clusterStrokes, recognizeCluster } from './handwriting/recognize';
 import { TextEntry } from './ui/text-entry';
 import { TextHit } from './render/texts';
-import { deleteScore, lastScoreId, listScores, loadScore, migrate, saveScore } from './storage/local';
+import {
+  deleteScore, initStorage, lastScoreId, listScores, listTrash, loadScore, migrate, onExternalChange, onStorageError, purgeScore,
+  flushStorage, refreshStorage, restoreScore, saveScore, storageBackend, usageBytes, TRASH_DAYS,
+} from './storage/local';
 import {
   BackupState, LOCAL_LIMIT_BYTES, PersistState, backupAll, backupFileName, changedSinceBackup, isQuotaError,
-  isStandalone, localUsageBytes, parseBackup, requestPersist, restoreBackup, saveFileToDevice, shouldRemindBackup,
+  isStandalone, parseBackup, requestPersist, restoreBackup, saveFileToDevice, shouldRemindBackup,
 } from './storage/backup';
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -36,6 +39,8 @@ function initialScore(): Score {
 }
 
 applyIcons();
+// 保存先（IndexedDB）を開き、全曲を読み込んでから始める
+await initStorage();
 const editor = new Editor(initialScore());
 const scoreEl = $('#score');
 const wrap = $('#score-wrap');
@@ -69,9 +74,30 @@ function requestRender() {
   rafPending = true;
   requestAnimationFrame(() => {
     rafPending = false;
-    render();
+    try {
+      render();
+    } catch (err) {
+      showError(err, '楽譜の表示');
+    }
   });
 }
+
+// ---------- 予期しないエラー ----------
+// 操作の途中で失敗しても楽譜は Editor が操作前に戻す。ここでは知らせるだけにして、アプリは使い続けられるようにする
+let lastErrorAt = 0;
+function showError(err: unknown, where = '操作') {
+  console.error(err);
+  const now = Date.now();
+  if (now - lastErrorAt < 1500) return; // 続けて出たものはまとめる
+  lastErrorAt = now;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const saveFailed = $('#save-status').classList.contains('error');
+  toast(`${where}の途中で問題が起きました。編集の操作だった場合は、その操作の前の状態に戻しています。`
+    + (saveFailed ? '保存もできていないので、バックアップを取ってください。' : '')
+    + (msg ? `（${msg.slice(0, 80)}）` : ''), 6000);
+}
+window.addEventListener('error', (e) => showError(e.error ?? e.message));
+window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 
 function render() {
   const avail = Math.max(320, wrap.clientWidth - 24);
@@ -98,7 +124,7 @@ function render() {
   $('#zoom-label').textContent = Math.round(zoom * 100) + '%';
 }
 
-(['w', 'h', 'q', '8', '16'] as const).forEach((d) => {
+(['w', 'h', 'q', '8', '16', '32'] as const).forEach((d) => {
   const b = document.createElement('button');
   b.className = 'tool';
   b.dataset.duration = d;
@@ -106,7 +132,7 @@ function render() {
   const cap = document.createElement('span');
   cap.textContent = d === 'w' ? '全音符' : `${DURATION_LABELS[d]}`;
   b.appendChild(cap);
-  b.title = `${DURATION_LABELS[d]}音符 (${({ w: 7, h: 6, q: 5, '8': 4, '16': 3 } as Record<string, number>)[d]})`;
+  b.title = `${DURATION_LABELS[d]}音符 (${({ w: 7, h: 6, q: 5, '8': 4, '16': 3, '32': 2 } as Record<string, number>)[d]})`;
   b.addEventListener('click', () => editor.setInputDuration(d));
   $('#durations').appendChild(b);
 });
@@ -120,8 +146,10 @@ function updatePalette() {
   const isNote = sel?.kind === 'note';
   document.querySelectorAll<HTMLButtonElement>('[data-voice]').forEach((b) =>
     b.classList.toggle('on', Number(b.dataset.voice) === editor.voice));
-  $('#btn-dot').classList.toggle('on', editor.inputDots > 0);
+  $('#btn-dot').classList.toggle('on', editor.inputDots === 1);
+  $('#btn-dot2').classList.toggle('on', editor.inputDots === 2);
   $('#btn-chord').classList.toggle('on', editor.chordMode);
+  $('#btn-insert').classList.toggle('on', editor.insertMode);
   $('#btn-tuplet').classList.toggle('on', editor.inTuplet);
   // 入力モードのタイは「直前の音とタイでつないで足す」なので、選択がなくても押せる
   $('#btn-tie').classList.toggle('on', !!(isNote && sel.tie));
@@ -212,8 +240,21 @@ function flushSave() {
 window.addEventListener('pagehide', flushSave);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
 const statusEl = $('#save-status');
+function reportSaveError(err: unknown) {
+  statusEl.textContent = '保存できませんでした';
+  statusEl.classList.add('error');
+  if (!saveErrorShown) {
+    saveErrorShown = true;
+    showBackupBanner(isQuotaError(err)
+      ? 'ブラウザの保存場所がいっぱいで保存できません。バックアップを取ってから、使わない楽譜を消してください。'
+      : 'この楽譜をブラウザに保存できませんでした。念のためバックアップを取ってください。');
+  }
+}
+// IndexedDB への書き込みはあとから失敗が分かる
+onStorageError(reportSaveError);
 editor.onChange((reason) => {
   requestRender();
+  if (editor.lastNotice) { toast(editor.lastNotice); editor.lastNotice = null; }
   if (reason === 'score') {
     statusEl.textContent = '保存中…';
     clearTimeout(saveTimer);
@@ -224,17 +265,34 @@ editor.onChange((reason) => {
         statusEl.textContent = '保存済み';
         statusEl.classList.remove('error');
       } catch (err) {
-        statusEl.textContent = '保存できませんでした';
-        statusEl.classList.add('error');
-        if (!saveErrorShown) {
-          saveErrorShown = true;
-          showBackupBanner(isQuotaError(err)
-            ? 'ブラウザの保存場所がいっぱいで保存できません。バックアップを取ってから、使わない楽譜を消してください。'
-            : 'この楽譜をブラウザに保存できませんでした。念のためバックアップを取ってください。');
-        }
+        reportSaveError(err);
       }
     }, 400);
   }
+});
+
+/** 別の楽譜に切り替える。待っている保存を先に済ませる */
+function openScore(sc: Score) {
+  flushSave();
+  editor.load(sc);
+}
+
+// 同じ楽譜を別のタブ・ホーム画面のアプリでも開いているとき：あちらの新しい版を読み込む
+function pickUpExternal() {
+  const cur = loadScore(editor.score.id);
+  if (!cur || cur.updatedAt <= editor.score.updatedAt) return;
+  if (saveTimer) {
+    // こちらにも保存前の変更がある：こちらを残し、知らせる
+    toast('別の画面でもこの楽譜が書き換えられています。こちらの変更で上書きします。', 6000);
+    return;
+  }
+  editor.load(cur);
+  toast('別の画面での変更を読み込みました');
+}
+onExternalChange((ids) => { if (ids.includes(editor.score.id)) pickUpExternal(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  void refreshStorage().then(pickUpExternal);
 });
 
 // ---------- タップ・ペン操作 ----------
@@ -453,6 +511,11 @@ on('#btn-finger', () => {
   updatePalette();
 });
 if (safeGet('score-editor:finger-draws') === '0') penLayer.setFingerDraws(false);
+function openShortcuts() {
+  if (dlgList.open) dlgList.close();
+  $<HTMLDialogElement>('#dlg-shortcuts').showModal();
+}
+on('#btn-shortcuts', openShortcuts);
 on('#btn-pen-help', () => $<HTMLDialogElement>('#dlg-pen-help').showModal());
 setupMarksPalette(editor, { onMessage: (t) => toast(t) });
 setupNotationPalette(editor, { onMessage: (t) => toast(t) });
@@ -488,6 +551,11 @@ document.querySelectorAll<HTMLButtonElement>('[data-voice]').forEach((b) =>
     editor.setVoice(Number(b.dataset.voice));
   }));
 on('#btn-dot', () => editor.toggleDot());
+on('#btn-dot2', () => editor.toggleDot(2));
+on('#btn-insert', () => {
+  editor.toggleInsertMode();
+  toast(editor.insertMode ? '挿入：入れた音のぶん、後ろの音をずらします' : '上書き：入れた音で、その位置の音を置き換えます');
+});
 on('#btn-rest', () => editor.inputRest());
 on('#btn-tie', () => { editor.toggleTie(); previewSelected(); });
 on('#btn-chord', () => editor.toggleChordMode());
@@ -529,14 +597,17 @@ on('#btn-zoom-out', () => setZoom(zoom / 1.15));
 on('#zoom-label', () => setZoom(1));
 
 let exporting = false;
-async function exportPdfNow() {
+async function exportPdfNow(partIndices?: number[]) {
   if (exporting) return;
   exporting = true;
   const label = $('#btn-pdf span');
   label.textContent = '作成中…';
   try {
     const { exportPdf } = await import('./export/pdf');
-    await exportPdf(editor.score);
+    if (partIndices) {
+      const names = partIndices.map((i) => partName(i));
+      await exportPdf(extractParts(editor.score, partIndices), { partLabel: names.join('・') });
+    } else await exportPdf(editor.score);
   } catch (e) {
     alert('PDFを作れませんでした: ' + (e as Error).message);
   } finally {
@@ -544,7 +615,38 @@ async function exportPdfNow() {
     label.textContent = 'PDF';
   }
 }
-on('#btn-pdf', exportPdfNow);
+on('#btn-pdf', () => exportPdfNow());
+
+// ---------- パート譜 ----------
+
+const CLEF_JA: Record<Clef, string> = { treble: 'ト音記号', bass: 'ヘ音記号', alto: 'ハ音記号' };
+function partName(i: number) {
+  const p = editor.score.parts[i];
+  return p?.name?.trim() || `譜表${i + 1}`;
+}
+const dlgParts = $<HTMLDialogElement>('#dlg-parts');
+on('#btn-export-parts', () => {
+  const box = $('#parts-choices');
+  box.innerHTML = '';
+  editor.score.parts.forEach((p, i) => {
+    const label = document.createElement('label');
+    label.className = 'check';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = String(i);
+    cb.checked = i === 0;
+    label.append(cb, ` ${partName(i)}（${CLEF_JA[p.clef]}）`);
+    box.appendChild(label);
+  });
+  if (dlgList.open) dlgList.close();
+  dlgParts.showModal();
+});
+on('#btn-parts-pdf', () => {
+  const picked = [...document.querySelectorAll<HTMLInputElement>('#parts-choices input:checked')].map((c) => Number(c.value));
+  if (!picked.length) { alert('譜表を1つ以上選んでください'); return; }
+  dlgParts.close();
+  void exportPdfNow(picked);
+});
 
 // ---------- 小節メニュー ----------
 
@@ -615,7 +717,7 @@ titleInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') titleInpu
 
 // ---------- キーボード（PC・外付けキーボード向け） ----------
 
-const DURATION_KEYS: Record<string, DurationType> = { '3': '16', '4': '8', '5': 'q', '6': 'h', '7': 'w' };
+const DURATION_KEYS: Record<string, DurationType> = { '2': '32', '3': '16', '4': '8', '5': 'q', '6': 'h', '7': 'w' };
 document.addEventListener('keydown', (e) => {
   const t = e.target as HTMLElement;
   if (t.tagName === 'INPUT' || t.tagName === 'SELECT' || document.querySelector('dialog[open]')) return;
@@ -641,9 +743,12 @@ document.addEventListener('keydown', (e) => {
   if (DURATION_KEYS[k]) { editor.setInputDuration(DURATION_KEYS[k]); return; }
   switch (k) {
     case 'n': case 'N': setMode(editor.mode === 'input' ? 'select' : 'input'); break;
+    case 'i': case 'I': editor.toggleInsertMode(); break;
     case 'p': case 'P': setMode(editor.mode === 'pen' ? 'input' : 'pen'); break;
     case 'Escape': if (editor.range) editor.clearRange(); else setMode('select'); break;
     case '.': editor.toggleDot(); break;
+    case ',': editor.toggleDot(2); break;
+    case '?': openShortcuts(); break;
     case '0': editor.inputRest(); break;
     case 't': case 'T': editor.toggleTie(); break;
     case 'ArrowUp': e.preventDefault(); editor.transposeSelected(e.shiftKey ? 7 : 1); break;
@@ -663,7 +768,10 @@ const dlgList = $<HTMLDialogElement>('#dlg-list');
 function openList() {
   const ul = $('#score-list');
   ul.innerHTML = '';
-  for (const s of listScores()) {
+  const q = $<HTMLInputElement>('#score-search').value.trim().toLowerCase();
+  const all = listScores();
+  $('#score-search').hidden = all.length < 6 && !q;
+  for (const s of all.filter((x) => !q || x.title.toLowerCase().includes(q))) {
     const li = document.createElement('li');
     if (s.id === editor.score.id) li.className = 'current';
     const name = document.createElement('span');
@@ -674,35 +782,90 @@ function openList() {
     name.appendChild(small);
     name.addEventListener('click', () => {
       const sc = loadScore(s.id);
-      if (sc) { editor.load(sc); saveScore(sc); }
+      if (sc) { openScore(sc); saveScore(sc); }
       dlgList.close();
+    });
+    const dup = document.createElement('button');
+    dup.type = 'button';
+    dup.className = 'pb';
+    dup.textContent = '複製';
+    dup.title = 'この楽譜の写しを作って開く';
+    dup.addEventListener('click', () => {
+      if (s.id === editor.score.id) flushSave();
+      const src = s.id === editor.score.id ? editor.score : loadScore(s.id);
+      if (!src) return;
+      const copy: Score = { ...JSON.parse(JSON.stringify(src)), id: uid(), title: `${src.title}のコピー`, updatedAt: Date.now() };
+      saveScore(copy);
+      openScore(copy);
+      dlgList.close();
+      toast(`「${copy.title}」を作りました`);
     });
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'pb danger';
     del.textContent = '削除';
+    del.title = 'ゴミ箱に入れる（' + TRASH_DAYS + '日のあいだは戻せます）';
     del.addEventListener('click', () => {
-      if (!confirm(`「${s.title}」を削除しますか？`)) return;
+      if (s.id === editor.score.id) flushSave();
       deleteScore(s.id);
+      toast(`「${s.title}」をゴミ箱に入れました。${TRASH_DAYS}日のあいだは、一覧の下の「ゴミ箱」から戻せます。`, 5000);
       if (s.id === editor.score.id) {
         const next = listScores()[0];
         const sc = next ? loadScore(next.id) : null;
-        editor.load(sc ?? createScore());
+        openScore(sc ?? createScore());
         saveScore(editor.score);
       }
       openList();
     });
-    li.append(name, del);
+    li.append(name, dup, del);
     ul.appendChild(li);
   }
+  renderTrash();
   updateBackupStatus();
   if (!dlgList.open) dlgList.showModal();
+}
+$('#score-search').addEventListener('input', () => openList());
+
+/** ゴミ箱：戻す・完全に消す */
+function renderTrash() {
+  const box = $('#trash');
+  const list = listTrash();
+  box.hidden = !list.length;
+  $('#trash-count').textContent = String(list.length);
+  const ul = $('#trash-list');
+  ul.innerHTML = '';
+  for (const s of list) {
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = s.title;
+    const small = document.createElement('small');
+    const left = Math.max(0, TRASH_DAYS - Math.floor((Date.now() - (s.trashedAt ?? 0)) / 86400000));
+    small.textContent = `あと${left}日で消えます`;
+    name.appendChild(small);
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.className = 'pb';
+    back.textContent = '戻す';
+    back.addEventListener('click', () => { restoreScore(s.id); openList(); });
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.className = 'pb danger';
+    purge.textContent = '完全に消す';
+    purge.addEventListener('click', () => {
+      if (!confirm(`「${s.title}」を完全に消します。戻せません。よろしいですか？`)) return;
+      purgeScore(s.id);
+      openList();
+    });
+    li.append(name, back, purge);
+    ul.appendChild(li);
+  }
 }
 on('#btn-list', openList);
 function newScore(grand: boolean) {
   const s = createScore({ grandStaff: grand });
   saveScore(s);
-  editor.load(s);
+  openScore(s);
   setMode('input');
   dlgList.close();
 }
@@ -731,7 +894,7 @@ $<HTMLInputElement>('#file-import-score').addEventListener('change', async (e) =
     r.score.id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
     r.score.updatedAt = Date.now();
     saveScore(r.score);
-    editor.load(r.score);
+    openScore(r.score);
     dlgList.close();
     const what = r.source === 'pdf' ? 'PDFから楽譜を戻しました' : r.source === 'musicxml' ? 'MusicXMLを取り込みました' : '楽譜を開きました';
     toast(r.warnings.length ? `${what}。注意：${r.warnings.join('／')}` : `${what}（${r.score.parts[0].measures.length}小節）`, r.warnings.length ? 9000 : 3500);
@@ -743,6 +906,11 @@ on('#btn-export-musicxml', async () => {
   const { toMusicXml } = await import('./export/musicxml');
   const blob = new Blob([toMusicXml(editor.score)], { type: 'application/vnd.recordare.musicxml+xml' });
   await saveFileToDevice(blob, safeFileName(editor.score.title) + '.musicxml');
+});
+on('#btn-export-midi', async () => {
+  const { scoreToMidi } = await import('./export/midi');
+  const blob = new Blob([scoreToMidi(editor.score)], { type: 'audio/midi' });
+  await saveFileToDevice(blob, safeFileName(editor.score.title) + '.mid');
 });
 on('#btn-export-json', () => {
   const blob = new Blob([JSON.stringify(editor.score, null, 1)], { type: 'application/json' });
@@ -760,7 +928,7 @@ $<HTMLInputElement>('#file-import').addEventListener('change', async (e) => {
     const s = migrate(JSON.parse(await file.text()));
     s.id = crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
     saveScore(s);
-    editor.load(s);
+    openScore(s);
     dlgList.close();
   } catch (err) {
     alert('読み込めませんでした: ' + (err as Error).message);
@@ -796,9 +964,12 @@ function updateBackupStatus() {
     : 'まだバックアップしていません。');
   if (persistState === 'persisted') lines.push('ブラウザに「消さないで」と頼んであります。');
   else if (!isStandalone()) lines.push('Safari では、しばらく開かないとデータが消えることがあります。共有メニューの「ホーム画面に追加」から開くと消えにくくなります。');
-  const used = localUsageBytes();
-  const ratio = used / LOCAL_LIMIT_BYTES;
-  if (ratio > 0.1) lines.push(`保存場所の使用量：約${(used / 1024 / 1024).toFixed(1)}MB／5MB`);
+  const used = usageBytes();
+  const ratio = storageBackend() === 'localstorage' ? used / LOCAL_LIMIT_BYTES : 0;
+  if (storageBackend() === 'localstorage') {
+    lines.push('このブラウザでは容量の小さい保存場所（約5MB）しか使えません。こまめにバックアップしてください。');
+    if (ratio > 0.1) lines.push(`保存場所の使用量：約${(used / 1024 / 1024).toFixed(1)}MB／5MB`);
+  } else if (used > 1024 * 1024) lines.push(`保存している楽譜：約${(used / 1024 / 1024).toFixed(1)}MB`);
   el.textContent = lines.join('\n');
   el.style.whiteSpace = 'pre-line';
   el.classList.toggle('warn', !st.backupAt || changed > 0 || ratio > 0.8);
@@ -846,10 +1017,11 @@ $<HTMLInputElement>('#file-restore').addEventListener('change', async (e) => {
   if (!file) return;
   try {
     const scores = parseBackup(await file.text());
+    flushSave();
     const r = restoreBackup(scores);
     // 開いている楽譜がバックアップで新しくなったら開き直す
     const cur = loadScore(editor.score.id);
-    if (cur && cur.updatedAt > editor.score.updatedAt) editor.load(cur);
+    if (cur && cur.updatedAt > editor.score.updatedAt) openScore(cur);
     openList();
     const parts = [`${r.added}曲を追加`];
     if (r.updated) parts.push(`${r.updated}曲を新しい版に更新`);
@@ -872,7 +1044,7 @@ for (let f = -7; f <= 7; f++) {
   const label = f === 0 ? '調号なし（ハ長調／イ短調）' : `${Math.abs(f)}${f > 0 ? '♯' : '♭'}（${keyLabelJa(f)}）`;
   keySel.add(new Option(label, String(f)));
 }
-let pendingClefs: { clef: Clef; instrument: Instrument; remove: boolean; isNew: boolean }[] = [];
+let pendingClefs: { clef: Clef; instrument: Instrument; name: string; volume: number; remove: boolean; isNew: boolean }[] = [];
 
 function renderPartList() {
   const ul = $('#part-list');
@@ -880,25 +1052,35 @@ function renderPartList() {
   pendingClefs.forEach((p, i) => {
     if (p.remove) return;
     const li = document.createElement('li');
-    const label = document.createElement('span');
+    const label = document.createElement('input');
+    label.className = 'part-name';
     label.style.flex = '1';
-    label.textContent = `譜表 ${i + 1}${p.isNew ? '（追加）' : ''}`;
+    label.value = p.name;
+    label.placeholder = `譜表 ${i + 1}${p.isNew ? '（追加）' : ''}`;
+    label.title = '譜表の名前（パート譜の見出しなど）';
+    label.setAttribute('aria-label', `譜表 ${i + 1} の名前`);
+    label.addEventListener('input', () => (p.name = label.value));
     const sel = document.createElement('select');
     [['treble', 'ト音記号'], ['bass', 'ヘ音記号'], ['alto', 'ハ音記号（アルト）']].forEach(([v, t]) => sel.add(new Option(t, v)));
     sel.value = p.clef;
     sel.addEventListener('change', () => (p.clef = sel.value as Clef));
     const inst = document.createElement('select');
     inst.title = '音色';
-    [['piano', 'ピアノ'], ['synth', '電子音']].forEach(([v, t]) => inst.add(new Option(t, v)));
+    INSTRUMENTS.forEach(([v, t]) => inst.add(new Option(t, v)));
     inst.value = p.instrument;
     inst.addEventListener('change', () => (p.instrument = inst.value as Instrument));
+    const vol = document.createElement('select');
+    vol.title = '再生の音量';
+    [[1, '音量100%'], [0.75, '75%'], [0.5, '50%'], [0.25, '25%'], [0, '消音']].forEach(([v, t]) => vol.add(new Option(String(t), String(v))));
+    vol.value = String(p.volume);
+    vol.addEventListener('change', () => (p.volume = Number(vol.value)));
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'pb danger';
     del.textContent = '削除';
     del.disabled = pendingClefs.filter((q) => !q.remove).length <= 1;
     del.addEventListener('click', () => { p.remove = true; renderPartList(); });
-    li.append(label, sel, inst, del);
+    li.append(label, sel, inst, vol, del);
     ul.appendChild(li);
   });
 }
@@ -913,13 +1095,13 @@ function openSettings() {
   $<HTMLSelectElement>('#set-beattype').value = String(s.timeSignature.beatType);
   keySel.value = String(s.keyFifths);
   perSystemSel.value = String(s.layout?.measuresPerSystem ?? 0);
-  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, remove: false, isNew: false }));
+  pendingClefs = s.parts.map((p) => ({ clef: p.clef, instrument: p.instrument, name: p.name, volume: p.volume ?? 1, remove: false, isNew: false }));
   renderPartList();
   dlgSet.showModal();
 }
 on('#btn-settings', openSettings);
-on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', remove: false, isNew: true }); renderPartList(); });
-on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-treble', () => { pendingClefs.push({ clef: 'treble', instrument: 'piano', name: '', volume: 1, remove: false, isNew: true }); renderPartList(); });
+on('#btn-add-bass', () => { pendingClefs.push({ clef: 'bass', instrument: 'piano', name: '', volume: 1, remove: false, isNew: true }); renderPartList(); });
 
 dlgSet.addEventListener('close', () => {
   if (dlgSet.returnValue !== 'ok') return;
@@ -953,6 +1135,8 @@ dlgSet.addEventListener('close', () => {
     if (!p.isNew && editor.score.parts[i] && editor.score.parts[i].clef !== p.clef) editor.setPartClef(i, p.clef);
     if (p.isNew) editor.addPart(p.clef);
     if (editor.score.parts[i] && editor.score.parts[i].instrument !== p.instrument) editor.setPartInstrument(i, p.instrument);
+    if (editor.score.parts[i] && p.name.trim()) editor.setPartName(i, p.name.trim());
+    if (editor.score.parts[i] && (editor.score.parts[i].volume ?? 1) !== p.volume) editor.setPartVolume(i, p.volume);
   });
 });
 
@@ -979,8 +1163,9 @@ function previewSelected(pos?: number) {
 }
 
 // iPadで音が出るよう、最初に触れたときに音の準備をする
-document.addEventListener('pointerdown', unlock, { capture: true, once: true });
-document.addEventListener('keydown', unlock, { capture: true, once: true });
+// iPad はスリープや別のアプリから戻ると音が止まった状態になることがあるので、触れるたびに確かめる（止まっていなければ何もしない）
+document.addEventListener('pointerdown', unlock, { capture: true });
+document.addEventListener('keydown', unlock, { capture: true });
 
 // ---------- 画面の鍵盤 ----------
 
@@ -1004,6 +1189,14 @@ const keyboard = new PianoKeyboard($('#keyboard'), {
   },
 }, Number(safeGet('score-editor:kb-octave')) || 3);
 
+/** 押さえたままの鍵の音をすべて止める（画面の回転・オクターブ切り替え・裏に回したとき） */
+function releaseHeld() {
+  for (const v of held.values()) v.stop();
+  held.clear();
+}
+window.addEventListener('blur', releaseHeld);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') releaseHeld(); });
+
 function updateRange() {
   const range = keyboard.rangeLabel();
   $('#kb-oct-down').title = `1オクターブ下へ（いま ${range}）`;
@@ -1020,8 +1213,8 @@ function setPanel(show: boolean) {
   requestAnimationFrame(() => requestAnimationFrame(() => focusInputPosition(true)));
 }
 on('#btn-keyboard', () => setPanel(panel.hidden));
-on('#kb-oct-down', () => { keyboard.shiftOctave(-1); updateRange(); });
-on('#kb-oct-up', () => { keyboard.shiftOctave(1); updateRange(); });
+on('#kb-oct-down', () => { releaseHeld(); keyboard.shiftOctave(-1); updateRange(); });
+on('#kb-oct-up', () => { releaseHeld(); keyboard.shiftOctave(1); updateRange(); });
 
 // ---------- 再生 ----------
 
@@ -1075,13 +1268,61 @@ function stopPlayback() {
   player.stop();
 }
 
+// ---------- メトロノーム・カウント ----------
+
+let metronomeOn = safeGet('score-editor:metronome') === '1';
+let countInOn = safeGet('score-editor:count-in') === '1';
+let loopOn = safeGet('score-editor:loop') !== '0';
+const metroMenu = $('#metronome-menu');
+function updateMetronome() {
+  const on1 = $('#btn-metro-on');
+  const on2 = $('#btn-metro-count');
+  on1.textContent = (metronomeOn ? '✓ ' : '　 ') + 'メトロノームを鳴らす';
+  on2.textContent = (countInOn ? '✓ ' : '　 ') + '1小節カウントしてから始める';
+  on1.setAttribute('aria-checked', String(metronomeOn));
+  on2.setAttribute('aria-checked', String(countInOn));
+  const on3 = $('#btn-metro-loop');
+  on3.textContent = (loopOn ? '✓ ' : '　 ') + '範囲を選んで再生したら、くり返す';
+  on3.setAttribute('aria-checked', String(loopOn));
+  $('#btn-metronome').classList.toggle('on', metronomeOn || countInOn);
+}
+updateMetronome();
+on('#btn-metronome', () => {
+  if (!metroMenu.hidden) { metroMenu.hidden = true; return; }
+  metroMenu.hidden = false;
+  const r = $('#btn-metronome').getBoundingClientRect();
+  const m = metroMenu.getBoundingClientRect();
+  metroMenu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - m.width - 8)) + 'px';
+  metroMenu.style.top = r.bottom + 8 + 'px';
+});
+document.addEventListener('pointerdown', (e) => {
+  const t = e.target as HTMLElement;
+  if (!metroMenu.hidden && !t.closest('#metronome-menu, #btn-metronome')) metroMenu.hidden = true;
+}, { capture: true });
+on('#btn-metro-on', () => { metronomeOn = !metronomeOn; safeSet('score-editor:metronome', metronomeOn ? '1' : '0'); updateMetronome(); });
+on('#btn-metro-loop', () => { loopOn = !loopOn; safeSet('score-editor:loop', loopOn ? '1' : '0'); updateMetronome(); });
+on('#btn-metro-count', () => { countInOn = !countInOn; safeSet('score-editor:count-in', countInOn ? '1' : '0'); updateMetronome(); });
+
 function togglePlay(fromMeasure = editor.cursor.measureIndex) {
   if (player.playing) { stopPlayback(); return; }
   for (const v of held.values()) v.stop();
   held.clear();
   playMarks = [];
+  // 範囲を選んでいたら、その小節だけを再生（くり返しがオンなら止めるまでくり返す）
+  let toMeasure: number | undefined;
+  const r = editor.range;
+  if (r) {
+    const n = editor.score.parts[0].measures.length;
+    const at = (tick: number) => { let mi = 0; while (mi + 1 < n && measureStartTick(editor.score, mi + 1) <= tick) mi++; return mi; };
+    fromMeasure = at(r.start);
+    toMeasure = at(Math.max(r.start, r.end - 1));
+  }
   const ok = player.play(editor.score, {
     fromMeasure,
+    toMeasure,
+    loop: toMeasure !== undefined && loopOn,
+    metronome: metronomeOn,
+    countIn: countInOn,
     onMark(m) {
       playMarks[m.partIndex] = m;
       drawPlayhead();
@@ -1332,12 +1573,22 @@ document.addEventListener('dblclick', (e) => e.preventDefault());
 // ---------- 起動 ----------
 
 window.addEventListener('resize', () => {
+  releaseHeld();
   if (panelShown()) { keyboard.layout(); updateRange(); }
   requestRender();
 });
 // 初めての人には鍵盤を出しておく
 setPanel(safeGet('score-editor:keyboard') !== '0');
-render();
+try {
+  render();
+} catch (err) {
+  // 前回の楽譜が壊れていて描けない：一覧には残したまま、新しい楽譜で始める（毎回の起動で止まらないように）
+  console.error(err);
+  const broken = editor.score.title;
+  editor.load(createScore());
+  render();
+  toast(`前回の楽譜「${broken}」を表示できなかったため、新しい楽譜で始めました。元の楽譜は一覧に残っています。`, 8000);
+}
 try {
   saveScore(editor.score);
   statusEl.textContent = '保存済み';
@@ -1349,7 +1600,37 @@ requestPersist().then((st) => { persistState = st; });
 setTimeout(maybeRemindBackup, 4000);
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  navigator.serviceWorker.register('./sw.js').catch(() => { /* オフライン対応なしで続ける */ });
+  // 新しい版は「待機」させておき、開き直すと決めたときだけ切り替える。
+  // 「あとで」の間は古い版の部品（PDF書き出し・取り込み）が古いキャッシュから読めるので、使い続けられる
+  let reloading = false;
+  let waiting: ServiceWorker | null = null;
+  const offer = (w: ServiceWorker | null) => {
+    if (!w || !navigator.serviceWorker.controller) return; // 初めて入ったときは知らせない
+    waiting = w;
+    $('#update-banner').hidden = false;
+  };
+  navigator.serviceWorker.register('./sw.js').then((reg) => {
+    offer(reg.waiting);
+    reg.addEventListener('updatefound', () => {
+      const w = reg.installing;
+      w?.addEventListener('statechange', () => { if (w.state === 'installed') offer(w); });
+    });
+    // 開いたままでも、ときどき新しい版を確かめる
+    setInterval(() => reg.update().catch(() => undefined), 60 * 60 * 1000);
+  }).catch(() => { /* オフライン対応なしで続ける */ });
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!reloading) return;
+    location.reload();
+  });
+  on('#btn-update-reload', () => {
+    flushSave();
+    void flushStorage().then(() => {
+      if (!waiting) { location.reload(); return; }
+      reloading = true;
+      waiting.postMessage('skip-waiting');
+    });
+  });
+  on('#btn-update-later', () => { $('#update-banner').hidden = true; });
 }
 
 // 開発中の確認用

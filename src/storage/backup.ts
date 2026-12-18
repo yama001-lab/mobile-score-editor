@@ -134,19 +134,6 @@ export function isStandalone(): boolean {
   }
 }
 
-/** localStorage のうち、このアプリが使っている量（文字数×2バイトの目安） */
-export function localUsageBytes(prefix = 'score-editor:'): number {
-  let n = 0;
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(prefix)) n += (k.length + (localStorage.getItem(k)?.length ?? 0)) * 2;
-    }
-  } catch { /* 読めない環境 */ }
-  return n;
-}
-
-/** localStorage はおおよそ5MBまで（Safari・Chrome） */
 export const LOCAL_LIMIT_BYTES = 5 * 1024 * 1024;
 
 export function backupFileName(now = new Date()): string {

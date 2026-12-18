@@ -16,7 +16,7 @@ import {
   normalizeMeasure, uid, MeasureAttrs,
 } from '../model/score';
 import { Bars, TimedEvent, buildMeasures } from './timeline';
-import { EventTexts } from '../model/score';
+import { EventTexts, Instrument } from '../model/score';
 import { KIND_SUFFIX, MAX_VERSES } from '../model/texts';
 import { MarkState, newMarkState, readDirectionMarks, readNoteMarks, resolveImportedSpanners } from './musicxml-marks';
 
@@ -114,8 +114,11 @@ export function parseMusicXml(xml: string): ImportResult {
     .find((c) => (c.getAttribute('type') ?? 'composer') === 'composer')?.textContent?.trim() ?? '';
 
   const partNames = new Map<string, string>();
+  const partInstruments = new Map<string, Instrument>();
   for (const sp of kids(kid(root, 'part-list') ?? root, 'score-part')) {
     partNames.set(sp.getAttribute('id') ?? '', txt(sp, 'part-name'));
+    const prog = Number(txt(kid(sp, 'midi-instrument'), 'midi-program'));
+    if (prog > 0) partInstruments.set(sp.getAttribute('id') ?? '', instrumentOfProgram(prog - 1));
   }
 
   let timeSignature: TimeSignature | null = null;
@@ -131,7 +134,7 @@ export function parseMusicXml(xml: string): ImportResult {
     if (!a) attrs.set(mi, (a = { measure: mi }));
     return a;
   };
-  const outParts: { name: string; staff: StaffState }[] = [];
+  const outParts: { name: string; staff: StaffState; instrument: Instrument }[] = [];
 
   for (const partEl of kids(root, 'part')) {
     const baseName = partNames.get(partEl.getAttribute('id') ?? '') ?? '';
@@ -355,7 +358,7 @@ export function parseMusicXml(xml: string): ImportResult {
       let name = baseName || `パート${outParts.length + 1}`;
       if (nums.length === 2 && piano) name = i === 0 ? '右手' : '左手';
       else if (nums.length > 1) name = `${name} ${i + 1}段目`;
-      outParts.push({ name, staff: staffOf(n) });
+      outParts.push({ name, staff: staffOf(n), instrument: partInstruments.get(partEl.getAttribute('id') ?? '') ?? 'piano' });
     });
   }
 
@@ -367,7 +370,7 @@ export function parseMusicXml(xml: string): ImportResult {
   let quantized = false;
   let dropped = false;
 
-  const parts: Part[] = outParts.map(({ name, staff }, i): Part => {
+  const parts: Part[] = outParts.map(({ name, staff, instrument }, i): Part => {
     // 元の TimedEvent をそのまま渡す（buildMeasures が placed を書き込み、スラーなどの両端に使う）
     const lists = [...staff.voices.values()].map((v) => v.events);
     if (!lists.length) lists.push([]);
@@ -399,7 +402,7 @@ export function parseMusicXml(xml: string): ImportResult {
       if (k === 0 || m.clef === cur) delete m.clef;
       else cur = m.clef;
     });
-    return { id: uid(), name, clef, instrument: 'piano', measures };
+    return { id: uid(), name, clef, instrument, measures };
   });
   if (quantized) warn.add('細かいリズム（連符など）は近い長さに丸めました');
   if (dropped) warn.add('重なっていた音の一部を省きました');
@@ -478,4 +481,15 @@ function readPitch(el: Element): Pitch {
     alter: Math.max(-2, Math.min(2, Math.round(num(el, 'alter')))),
     octave: Math.round(num(el, 'octave', 4)),
   };
+}
+
+/** General MIDI の音色番号（0始まり）から近い音色を選ぶ */
+export function instrumentOfProgram(p: number): Instrument {
+  if (p >= 16 && p <= 23) return 'organ';
+  if (p >= 24 && p <= 31) return 'guitar';
+  if (p >= 32 && p <= 39) return 'bass';
+  if (p >= 40 && p <= 55) return 'strings';
+  if (p >= 64 && p <= 79) return 'flute';
+  if (p >= 80 && p <= 103) return 'synth';
+  return 'piano';
 }

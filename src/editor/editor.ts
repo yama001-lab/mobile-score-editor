@@ -7,7 +7,7 @@ import {
   Pitch, comparePitch, diatonicIndex, fromDiatonic, fromMidi, keyAlter, samePitch, STEPS, Step,
 } from '../model/pitch';
 import {
-  Clef, copyTexts, EventLocation, Instrument, Measure, MusicEvent, NoteEvent, Score, createMeasure, createPart, equalizeMeasureCounts,
+  Clef, copyTexts, EventLocation, Instrument, Measure, MusicEvent, NoteEvent, Part, Score, createMeasure, createPart, equalizeMeasureCounts,
   beatTicks, ensureVoice, eventAt, eventTicks, findEvent, makeNote, makeRest, makeTupletGroup, measureCapacity, measureEvents,
   measureTicks, normalizeMeasure, overwriteAt, overwriteInTuplet, restsFor, splitRestAt, tickOfIndex, TimeSignature, tupletRange,
   voiceEvents, capacityAt, keyAt, measureAttrsAt, measureStartTick, reflowMeasures, shiftMeasureMarks, timeSigAt, updateMeasureAttrs,
@@ -17,7 +17,7 @@ import { Interval, transposeKey, transposePitch } from '../model/transpose';
 import { Articulation, Dynamic, SpannerKind } from '../model/score';
 import { setDynamicOn, toggleArticulationOn, toggleSpannerAt } from '../model/marks';
 import {
-  Clip, RangeSel, clearRange, eventSpan, extractRange, pasteClip, rangeEnds, rangeEventIds, rangeNotes,
+  Clip, RangeSel, clearRange, eventSpan, extractRange, insertEvents, locateTick, pasteClip, rangeEnds, rangeEventIds, rangeNotes,
 } from './range';
 import { lyricOf, setLyricOn } from '../model/texts';
 
@@ -39,6 +39,14 @@ type Listener = (reason: 'score' | 'view') => void;
 
 const MAX_HISTORY = 200;
 
+/** 元に戻す用の写し（小節ごとに文字列にして、変わらない小節は前の写しと共有する） */
+interface Snapshot {
+  head: string;
+  parts: { head: string; measures: string[] }[];
+  cursor: string;
+  sel: string | null;
+}
+
 export class Editor {
   score: Score;
   mode: Mode = 'input';
@@ -46,6 +54,10 @@ export class Editor {
   inputDots = 0;
   /** 入力した音を、選択中の音符に和音として重ねる */
   chordMode = false;
+  /** 挿入：入れた音のぶん、後ろの音をずらす（オフなら上書き） */
+  insertMode = false;
+  /** 挿入できなかった理由（画面で知らせる） */
+  lastNotice: string | null = null;
   cursor: Cursor = { partIndex: 0, measureIndex: 0, eventIndex: 0 };
   selectedId: string | null = null;
   /** 和音の中で操作対象にする音の番号 */
@@ -57,8 +69,9 @@ export class Editor {
   /** コピーした内容（楽譜をまたいで使える） */
   clipboard: Clip | null = null;
 
-  private undoStack: string[] = [];
-  private redoStack: string[] = [];
+  private undoStack: Snapshot[] = [];
+  private redoStack: Snapshot[] = [];
+  private lastSnap: Snapshot | null = null;
   private listeners: Listener[] = [];
   private coalesceToken: string | null = null;
 
@@ -78,6 +91,8 @@ export class Editor {
     this.score = score;
     this.undoStack = [];
     this.redoStack = [];
+    this.lastSnap = null;
+    this.coalesceToken = null;
     this.selectedId = null;
     this.range = null;
     this.rangeAnchor = null;
@@ -114,6 +129,7 @@ export class Editor {
     if (coalesce && coalesce === this.coalesceToken) {
       fn();
       this.score.updatedAt = Date.now();
+      this.redoStack = [];
       this.emit('score');
       return;
     }
@@ -121,8 +137,16 @@ export class Editor {
     // 範囲を使う操作は fn の中で範囲を設定し直す。それ以外の操作では範囲を解く
     this.range = null;
     this.rangeAnchor = null;
-    const before = JSON.stringify({ score: this.score, cursor: this.cursor, sel: this.selectedId });
-    fn();
+    const before = this.snapshot();
+    try {
+      fn();
+    } catch (err) {
+      // 途中で失敗した操作は丸ごと取り消し、楽譜を壊れたまま残さない
+      this.restore(before);
+      this.coalesceToken = null;
+      this.emit('view');
+      throw err;
+    }
     this.score.updatedAt = Date.now();
     this.undoStack.push(before);
     if (this.undoStack.length > MAX_HISTORY) this.undoStack.shift();
@@ -130,17 +154,59 @@ export class Editor {
     this.emit('score');
   }
 
-  private restore(snapshot: string) {
-    const s = JSON.parse(snapshot);
-    this.score = s.score;
-    this.cursor = s.cursor;
-    this.selectedId = s.sel;
+  private restore(snap: Snapshot) {
+    const score = JSON.parse(snap.head) as Score;
+    score.parts = snap.parts.map((p) => {
+      const part = JSON.parse(p.head) as Part;
+      part.measures = p.measures.map((m) => JSON.parse(m));
+      return part;
+    });
+    this.score = score;
+    this.cursor = JSON.parse(snap.cursor);
+    this.selectedId = snap.sel;
     this.range = null;
     this.rangeAnchor = null;
   }
 
-  private snapshot() {
-    return JSON.stringify({ score: this.score, cursor: this.cursor, sel: this.selectedId });
+  /**
+   * 元に戻す用の写し。小節ごとの文字列に分け、直前の写しと同じ小節は同じ文字列を使い回す
+   * （200小節の曲でも、1回の操作で増えるのは変わった小節の分だけ）。
+   */
+  private snapshot(): Snapshot {
+    const prev = this.lastSnap;
+    // 項目の並びを変えないよう、parts / measures は空にした形で残す
+    const snap: Snapshot = {
+      head: JSON.stringify({ ...this.score, parts: [] }),
+      parts: this.score.parts.map((part, pi) => {
+        const old = prev?.parts[pi];
+        return {
+          head: JSON.stringify({ ...part, measures: [] }),
+          measures: part.measures.map((m, mi) => {
+            const j = JSON.stringify(m);
+            const o = old?.measures[mi];
+            return o === j ? o : j;
+          }),
+        };
+      }),
+      cursor: JSON.stringify(this.cursor),
+      sel: this.selectedId,
+    };
+    this.lastSnap = snap;
+    return snap;
+  }
+
+  /** 元に戻す履歴のおおよその大きさ（文字数。同じ文字列は1回だけ数える） */
+  historySize(): number {
+    const seen = new Set<string>();
+    let n = 0;
+    for (const s of [...this.undoStack, ...this.redoStack]) {
+      n += s.head.length + s.cursor.length;
+      for (const p of s.parts) {
+        n += p.head.length;
+        for (const m of p.measures) if (!seen.has(m)) { seen.add(m); n += m.length; }
+      }
+    }
+    return n;
   }
 
   /** ドラッグなどの一続きの操作の終わり */
@@ -151,16 +217,21 @@ export class Editor {
   undo() {
     const s = this.undoStack.pop();
     if (!s) return;
+    this.coalesceToken = null;
     this.redoStack.push(this.snapshot());
     this.restore(s);
+    // 戻した内容も「いま書き換えた」ものとして保存・バックアップの判定に数える
+    this.score.updatedAt = Date.now();
     this.emit('score');
   }
 
   redo() {
     const s = this.redoStack.pop();
     if (!s) return;
+    this.coalesceToken = null;
     this.undoStack.push(this.snapshot());
     this.restore(s);
+    this.score.updatedAt = Date.now();
     this.emit('score');
   }
 
@@ -180,12 +251,18 @@ export class Editor {
     else this.emit('view');
   }
 
-  toggleDot() {
-    this.inputDots = this.inputDots ? 0 : 1;
+  /** 付点（count=1）・複付点（count=2）を付け外しする */
+  toggleDot(count = 1) {
+    this.inputDots = this.inputDots === count ? 0 : count;
     if (this.mode === 'select' && this.selectedId && !this.range) {
       const sel = this.selected;
       if (sel) this.setSelectedDuration(sel.duration, this.inputDots);
     } else this.emit('view');
+  }
+
+  toggleInsertMode() {
+    this.insertMode = !this.insertMode;
+    this.emit('view');
   }
 
   toggleChordMode() {
@@ -376,7 +453,54 @@ export class Editor {
   }
 
   private placeAtCursor(pitches: Pitch[] | null) {
+    if (this.insertMode && this.insertAtCursor(pitches)) return;
     this.mutate(() => this.placeAtCursorRaw(pitches));
+  }
+
+  /** 入力位置の曲頭からのティック */
+  private cursorTick(): number {
+    const c = this.cursor;
+    const m = this.score.parts[c.partIndex]?.measures[c.measureIndex];
+    let t = measureStartTick(this.score, c.measureIndex);
+    if (!m) return t;
+    const voice = c.voice ?? 0;
+    const events = voiceEvents(m, voice).length ? voiceEvents(m, voice) : m.events;
+    for (let i = 0; i < Math.min(c.eventIndex, events.length); i++) t += eventTicks(events[i]);
+    return t;
+  }
+
+  /**
+   * 挿入モードで音（休符）を入れる。後ろの音はずらす。連符の中、またはずらすと連符が小節線をまたぐときは false
+   * （連符の中は上書きで入れ、またぐときは知らせて何もしない）。
+   */
+  private insertAtCursor(pitches: Pitch[] | null): boolean {
+    const { partIndex, measureIndex, eventIndex } = this.cursor;
+    const voice = this.voice;
+    const m = this.score.parts[partIndex]?.measures[measureIndex];
+    if (m && voiceEvents(m, voice)[eventIndex]?.tuplet) return false;
+    const start = this.cursorTick();
+    const ev: MusicEvent = pitches ? makeNote(pitches, this.inputDuration, this.inputDots) : makeRest(this.inputDuration, this.inputDots);
+    const len = eventTicks(ev);
+    let ok = true;
+    this.mutate(() => {
+      const written = insertEvents(this.score, partIndex, voice, start, [ev]);
+      if (!written) { ok = false; return; }
+      let loc = locateTick(this.score, partIndex, voice, start + len);
+      if (loc.measureIndex >= this.score.parts[partIndex].measures.length) {
+        this.ensureMeasure(loc.measureIndex);
+        loc = { measureIndex: loc.measureIndex, eventIndex: 0 };
+      }
+      this.cursor = voice ? { partIndex, ...loc, voice } : { partIndex, ...loc };
+      this.selectedId = written[0]?.id ?? null;
+      this.selectedPitchIndex = 0;
+    });
+    if (!ok) {
+      // 何も変わっていないので、元に戻す履歴も積まない
+      this.undoStack.pop();
+      this.lastNotice = 'ずらすと連符が小節線をまたぐため、挿入できませんでした';
+      this.emit('view');
+    }
+    return true;
   }
 
   private placeAtCursorRaw(pitches: Pitch[] | null) {
@@ -1382,6 +1506,25 @@ export class Editor {
       this.score.parts.splice(index, 1);
       this.cursor = { partIndex: 0, measureIndex: this.cursor.measureIndex, eventIndex: 0 };
       this.selectedId = null;
+    });
+  }
+
+  /** 譜表の名前（パート譜の見出しやMusicXML・MIDIのパート名に使う） */
+  setPartName(index: number, name: string) {
+    const part = this.score.parts[index];
+    if (!part || part.name === name) return;
+    this.mutate(() => {
+      part.name = name;
+    });
+  }
+
+  /** 譜表の再生の音量（0〜1、0で消音） */
+  setPartVolume(index: number, volume: number) {
+    const part = this.score.parts[index];
+    if (!part) return;
+    this.mutate(() => {
+      if (volume >= 1) delete part.volume;
+      else part.volume = Math.max(0, volume);
     });
   }
 
